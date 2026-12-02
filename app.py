@@ -1084,6 +1084,109 @@ def _insert_paragraph_before(paragraph, text: str = "", style: str | None = None
         p_obj.add_run(text)
     return p_obj
 
+def _strip_paragraph_numbering(paragraph):
+    """Удаляет встроенную автонумерацию Word (w:numPr), чтобы номера заголовков не дублировались."""
+    pPr = paragraph._p.find(qn("w:pPr"))
+    if pPr is not None:
+        for numPr in pPr.findall(qn("w:numPr")):
+            pPr.remove(numPr)
+
+
+def _append_toc_entry_line(paragraph, level: int, num_str: str, title_str: str, anchor: str,
+                           style_cfg: dict, text_w_twips: int):
+    """
+    Формирует строку оглавления с отступом по уровню, курсивом для H2/H3,
+    табуляцией с точками до правого края и динамическим полем номера страницы PAGEREF.
+    """
+    p_el = paragraph._p
+    pPr = p_el.find(qn("w:pPr"))
+    if pPr is None:
+        pPr = OxmlElement("w:pPr")
+        p_el.insert(0, pPr)
+
+    for old_tabs in pPr.findall(qn("w:tabs")):
+        pPr.remove(old_tabs)
+
+    tabs = OxmlElement("w:tabs")
+    # Табулятор для выравнивания текста после номера (как на образце: "3.1.   The basic...")
+    num_tab_pos = int((level - 1) * 340 + 520)
+    t_left = OxmlElement("w:tab")
+    t_left.set(qn("w:val"), "left")
+    t_left.set(qn("w:pos"), str(num_tab_pos))
+    tabs.append(t_left)
+
+    # Правый табулятор с точками-заполнителями для номера страницы
+    t_right = OxmlElement("w:tab")
+    t_right.set(qn("w:val"), "right")
+    t_right.set(qn("w:leader"), "dot")
+    t_right.set(qn("w:pos"), str(text_w_twips))
+    tabs.append(t_right)
+    pPr.append(tabs)
+
+    paragraph.paragraph_format.left_indent = Cm((level - 1) * 0.6)
+    paragraph.paragraph_format.space_before = Pt(1.5 if level == 1 else 0.5)
+    paragraph.paragraph_format.space_after = Pt(1.5 if level == 1 else 0.5)
+
+    hl = OxmlElement("w:hyperlink")
+    hl.set(qn("w:anchor"), anchor)
+    hl.set(qn("w:history"), "1")
+
+    color_hex = style_cfg.get("link_color", "#000000").lstrip("#").upper()
+    is_italic = level >= 2
+
+    def _make_toc_run(txt: str | None = None, is_tab: bool = False):
+        r = OxmlElement("w:r")
+        rPr = OxmlElement("w:rPr")
+        c_el = OxmlElement("w:color")
+        c_el.set(qn("w:val"), color_hex)
+        rPr.append(c_el)
+        if is_italic:
+            rPr.append(OxmlElement("w:i"))
+        r.append(rPr)
+        if is_tab:
+            r.append(OxmlElement("w:tab"))
+        elif txt is not None:
+            t = OxmlElement("w:t")
+            t.set(qn("xml:space"), "preserve")
+            t.text = txt
+            r.append(t)
+        return r
+
+    if num_str:
+        hl.append(_make_toc_run(f"{num_str}."))
+        hl.append(_make_toc_run(is_tab=True))
+    hl.append(_make_toc_run(title_str))
+    hl.append(_make_toc_run(is_tab=True))
+
+    # Нативное поле Word PAGEREF <anchor> \h для автоматического номера страницы
+    r_begin = _make_toc_run()
+    fld_begin = OxmlElement("w:fldChar")
+    fld_begin.set(qn("w:fldCharType"), "begin")
+    r_begin.append(fld_begin)
+    hl.append(r_begin)
+
+    r_instr = OxmlElement("w:r")
+    instr = OxmlElement("w:instrText")
+    instr.set(qn("xml:space"), "preserve")
+    instr.text = f" PAGEREF {anchor} \\h "
+    r_instr.append(instr)
+    hl.append(r_instr)
+
+    r_sep = _make_toc_run()
+    fld_sep = OxmlElement("w:fldChar")
+    fld_sep.set(qn("w:fldCharType"), "separate")
+    r_sep.append(fld_sep)
+    hl.append(r_sep)
+
+    hl.append(_make_toc_run("1"))
+
+    r_end = _make_toc_run()
+    fld_end = OxmlElement("w:fldChar")
+    fld_end.set(qn("w:fldCharType"), "end")
+    r_end.append(fld_end)
+    hl.append(r_end)
+
+    p_el.append(hl)
 
 def process_and_export_docx(file_bytes: bytes, blocks: list[dict], style_cfg: dict) -> tuple[bytes, dict, dict]:
     doc = docx.Document(io.BytesIO(file_bytes))
@@ -1100,10 +1203,11 @@ def process_and_export_docx(file_bytes: bytes, blocks: list[dict], style_cfg: di
         for p in orig_paras:
             convert_unicode_scripts_in_paragraph(p)
 
-    # 2. Заголовки H1–H3 + закладки
+    # 2. Заголовки H1–H3 + закладки + сбор записей для оглавления
     first_h1_para = None
     toc_entries = []
     sec_p_map = entity_data["p_idx_to_new"]["sec"]
+    num_headings = bool(style_cfg.get("number_headings", True))
 
     for b in blocks:
         role = b["role"]
@@ -1116,13 +1220,14 @@ def process_and_export_docx(file_bytes: bytes, blocks: list[dict], style_cfg: di
                 p.style = f"Heading {level}"
             except Exception:
                 pass
+            _strip_paragraph_numbering(p)
             new_sec = sec_p_map[b["p_idx"]]
             clean_title = re.sub(r"^\d+(?:\.\d+)*\.?\s*", "", p.text.strip())
-            display_title = f"{new_sec}. {clean_title}" if style_cfg.get("number_headings", True) else clean_title
+            display_title = f"{new_sec}. {clean_title}" if num_headings else clean_title
             p.text = display_title
             anchor = "sec_" + new_sec.replace(".", "_")
             add_bookmark_to_paragraph(p, anchor, bm_counter.next())
-            toc_entries.append((level, display_title, anchor))
+            toc_entries.append((level, new_sec if num_headings else "", clean_title, anchor))
 
     # 3. Уравнения
     for p_idx, eq_num in entity_data["p_idx_to_new"]["eq"].items():
@@ -1140,23 +1245,22 @@ def process_and_export_docx(file_bytes: bytes, blocks: list[dict], style_cfg: di
         if b["role"] == "Body text":
             rewrite_paragraph_crossrefs_and_citations(orig_paras[b["p_idx"]], entity_data, cit_plan, style_cfg)
 
-    # 6. Оглавление (Contents / 0. Contents) перед первым H1
-    toc_mode = style_cfg.get("toc_mode", "Нет")
-    if toc_mode != "Нет" and first_h1_para is not None and toc_entries:
-        _insert_paragraph_before(first_h1_para, toc_mode, style="Heading 1")
-        for level, title_txt, anchor in toc_entries:
-            tp = _insert_paragraph_before(first_h1_para)
-            tp.paragraph_format.left_indent = Cm((level - 1) * 0.6)
-            tp.paragraph_format.space_before = Pt(1)
-            tp.paragraph_format.space_after = Pt(1)
-            tp._p.append(_make_hyperlink_el(anchor, title_txt, style_cfg))
-
-    # 7. Пересборка раздела References (через ref_formatter + Crossref)
+    # 6. Пересборка раздела References (через ref_formatter + Crossref)
     ref_blocks = [b for b in blocks if b["role"] == "References"]
     ref_heading_block = next((b for b in blocks if b["role"] == "References heading"), None)
     ordered_refs = cit_plan["ordered_refs"]
     ref_style_cfg = style_cfg.get("ref_style", ref_formatter.DEFAULT_REF_STYLE_CONFIG)
     formatted_ref_results = []
+
+    ref_heading_p = None
+    if ref_heading_block is not None:
+        ref_heading_p = orig_paras[ref_heading_block["p_idx"]]
+        try:
+            ref_heading_p.style = "Heading 1"
+        except Exception:
+            pass
+        _strip_paragraph_numbering(ref_heading_p)
+        add_bookmark_to_paragraph(ref_heading_p, "sec_references", bm_counter.next())
 
     if ordered_refs:
         pbar = st.progress(0.0, text="Форматирование References (Crossref)...")
@@ -1176,10 +1280,11 @@ def process_and_export_docx(file_bytes: bytes, blocks: list[dict], style_cfg: di
                 if p_del.getparent() is not None:
                     p_del.getparent().remove(p_del)
             insert_anchor_p = first_ref_p
-        elif ref_heading_block is not None:
+        elif ref_heading_p is not None:
             insert_anchor_p = doc.add_paragraph()
         else:
-            doc.add_paragraph("References", style="Heading 1")
+            ref_heading_p = doc.add_paragraph("References", style="Heading 1")
+            add_bookmark_to_paragraph(ref_heading_p, "sec_references", bm_counter.next())
             insert_anchor_p = doc.add_paragraph()
 
         ref_fmt = style_cfg.get("ref_num_format", "[{n}]\t")
@@ -1196,6 +1301,34 @@ def process_and_export_docx(file_bytes: bytes, blocks: list[dict], style_cfg: di
             add_bookmark_to_paragraph(rp, f"ref_{r_item['new_num']}", bm_counter.next())
 
     cit_plan["formatted_results"] = formatted_ref_results
+
+    # 7. Оглавление (Contents / 0. Contents) перед первым H1 с точками-заполнителями и PAGEREF
+    toc_mode = style_cfg.get("toc_mode", "Нет")
+    if toc_mode != "Нет" and first_h1_para is not None and toc_entries:
+        toc_h = _insert_paragraph_before(first_h1_para, toc_mode, style="Heading 1")
+        _strip_paragraph_numbering(toc_h)
+        toc_h.paragraph_format.space_after = Pt(6)
+
+        all_toc_items = list(toc_entries)
+        if ref_heading_p is not None:
+            ref_title_clean = re.sub(r"^\d+(?:\.\d+)*\.?\s*", "", ref_heading_p.text.strip()) or "References"
+            all_toc_items.append((1, "", ref_title_clean, "sec_references"))
+
+        for level, num_s, title_s, anchor in all_toc_items:
+            tp = _insert_paragraph_before(first_h1_para)
+            _append_toc_entry_line(tp, level, num_s, title_s, anchor, style_cfg, text_w_twips)
+
+        # Пустой абзац-разделитель между оглавлением и 1-м разделом
+        spacer_p = _insert_paragraph_before(first_h1_para)
+        spacer_p.paragraph_format.space_before = Pt(6)
+        spacer_p.paragraph_format.space_after = Pt(6)
+
+        # Включаем автообновление полей PAGEREF при открытии документа в Word
+        settings_el = doc.settings.element
+        if settings_el.find(qn("w:updateFields")) is None:
+            upd = OxmlElement("w:updateFields")
+            upd.set(qn("w:val"), "true")
+            settings_el.append(upd)
 
     out_buf = io.BytesIO()
     doc.save(out_buf)
