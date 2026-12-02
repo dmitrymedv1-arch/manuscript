@@ -422,9 +422,12 @@ def build_all_entity_maps(blocks: list[dict]) -> dict:
 # ==============================================================================
 
 def parse_caption_panels(caption_text: str) -> dict[str, str]:
-    """Разбивает подпись на общую часть ('_all') и фрагменты панелей ('a', 'b', 'c'...)."""
+    """
+    Разбивает подпись на общую часть ('_all') и фрагменты панелей ('a', 'b', 'c'...).
+    Поддерживает форматы '(a) ... (b)' и 'a) ... b)'.
+    """
     panels: dict[str, str] = {"_all": caption_text}
-    matches = list(re.finditer(r"\(([a-z])\)", caption_text))
+    matches = list(re.finditer(r"(?:(?<=^)|(?<=[\s:;.,–—]))\(?([a-z])\)(?=\s)", caption_text))
     if not matches:
         return panels
     panels["_pre"] = caption_text[: matches[0].start()]
@@ -1517,26 +1520,62 @@ def run_diagnostics(blocks: list[dict], entity_data: dict, cit_plan: dict) -> li
     sch_map = entity_data["maps"]["sch"]
     tbl_map = entity_data["maps"]["tbl"]
 
+    # Собираем доступные панели из подписей для проверки (a)/(b) и a)/b)
+    avail_panels = {"fig": {}, "sch": {}}
+    for kind in ("fig", "sch"):
+        for item in entity_data["lists"][kind]:
+            blk = blocks[item["p_idx"]]
+            pdict = parse_caption_panels(blk["raw_text"])
+            avail_panels[kind][item["new"]] = {k for k in pdict.keys() if len(k) == 1}
+
     cited = {"fig": set(), "sch": set(), "tbl": set()}
     missing_targets = {"fig": set(), "sch": set(), "tbl": set()}
+
+    fig_mention_re = re.compile(
+        r"\b(?:Figures?|Figs?\.?)\s+(S?\d+|[A-Z]\d*)(?:\s*\(([a-z](?:\s*[-–,]\s*[a-z])*)\)|([a-z](?:[-–,][a-z])*))?\b",
+        re.IGNORECASE,
+    )
+    sch_mention_re = re.compile(
+        r"\b(?:Schemes?|Схем[аы]?)\s+(S?\d+|[A-Z]\d*)(?:\s*\(([a-z](?:\s*[-–,]\s*[a-z])*)\)|([a-z](?:[-–,][a-z])*))?\b",
+        re.IGNORECASE,
+    )
+    tbl_mention_re = re.compile(
+        r"\b(?:Tables?|Таблиц[аы]?)\s+(S?\d+|[A-Z]\d*)\b",
+        re.IGNORECASE,
+    )
 
     for b in blocks:
         if b["role"] != "Body text":
             continue
-        raw = b["raw_text"]
-        for m in re.finditer(rf"\b(?:Figures?|Figs?\.?)\s+({CAPTION_TOKEN_RE})\b", raw, re.IGNORECASE):
+        raw = b["raw_text"].replace("\u00a0", " ")
+
+        for m in fig_mention_re.finditer(raw):
             tok = m.group(1)
+            panel_spec = m.group(2) or m.group(3) or ""
             if tok in fig_map:
-                cited["fig"].add(fig_map[tok])
+                new_n = fig_map[tok]
+                cited["fig"].add(new_n)
+                if panel_spec and avail_panels["fig"].get(new_n):
+                    for ltr in _expand_panel_letters(panel_spec):
+                        if ltr not in avail_panels["fig"][new_n]:
+                            issues.append(("warning", f"Figure {new_n}: в тексте есть ссылка на панель ({ltr}), но в подписи она не найдена."))
             elif not tok.upper().startswith("S"):
                 missing_targets["fig"].add(tok)
-        for m in re.finditer(rf"\b(?:Schemes?|Схем[аы]?)\s+({CAPTION_TOKEN_RE})\b", raw, re.IGNORECASE):
+
+        for m in sch_mention_re.finditer(raw):
             tok = m.group(1)
+            panel_spec = m.group(2) or m.group(3) or ""
             if tok in sch_map:
-                cited["sch"].add(sch_map[tok])
+                new_n = sch_map[tok]
+                cited["sch"].add(new_n)
+                if panel_spec and avail_panels["sch"].get(new_n):
+                    for ltr in _expand_panel_letters(panel_spec):
+                        if ltr not in avail_panels["sch"][new_n]:
+                            issues.append(("warning", f"Scheme {new_n}: в тексте есть ссылка на панель ({ltr}), но в подписи она не найдена."))
             elif not tok.upper().startswith("S"):
                 missing_targets["sch"].add(tok)
-        for m in re.finditer(rf"\b(?:Tables?|Таблиц[аы]?)\s+({CAPTION_TOKEN_RE})\b", raw, re.IGNORECASE):
+
+        for m in tbl_mention_re.finditer(raw):
             tok = m.group(1)
             if tok in tbl_map:
                 cited["tbl"].add(tbl_map[tok])
