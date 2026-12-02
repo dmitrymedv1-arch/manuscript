@@ -1372,6 +1372,60 @@ def _append_toc_entry_line(paragraph, level: int, num_str: str, title_str: str, 
 
     p_el.append(hl)
 
+def _update_heading_keep_style(paragraph, level: int, new_sec: str, num_headings: bool) -> str:
+    """
+    Обновляет номер заголовка, полностью сохраняя исходный шрифт, размер, цвет и начертание runs.
+    Возвращает чистый текст названия заголовка (без номера) для оглавления.
+    """
+    _strip_paragraph_numbering(paragraph)
+
+    # Устанавливаем только уровень структуры для навигации Word, не меняя визуальный стиль абзаца
+    p_el = paragraph._p
+    pPr = p_el.find(qn("w:pPr"))
+    if pPr is None:
+        pPr = OxmlElement("w:pPr")
+        p_el.insert(0, pPr)
+    for old_ol in pPr.findall(qn("w:outlineLvl")):
+        pPr.remove(old_ol)
+    ol = OxmlElement("w:outlineLvl")
+    ol.set(qn("w:val"), str(level - 1))
+    pPr.append(ol)
+
+    full_txt = paragraph.text
+    m_num = re.match(r"^\s*\d+(?:\.\d+)*\.?\s*", full_txt)
+    cut_len = m_num.end() if m_num else len(full_txt) - len(full_txt.lstrip())
+    clean_title = full_txt[cut_len:].strip()
+
+    # Срезаем старый номер в начале runs, сохраняя исходный rPr первого текстового run
+    remaining = cut_len
+    first_rPr = None
+    for r in list(p_el.findall(qn("w:r"))):
+        t_els = r.findall(qn("w:t"))
+        if not t_els:
+            continue
+        if first_rPr is None:
+            first_rPr = r.find(qn("w:rPr"))
+        r_txt = "".join(t.text or "" for t in t_els)
+        if len(r_txt) <= remaining:
+            remaining -= len(r_txt)
+            r.getparent().remove(r)
+        else:
+            new_s = r_txt[remaining:]
+            for extra_t in t_els[1:]:
+                r.remove(extra_t)
+            t_els[0].text = new_s
+            t_els[0].set(qn("xml:space"), "preserve")
+            remaining = 0
+        if remaining <= 0:
+            break
+
+    if num_headings and new_sec:
+        prefix_run = _make_run_el(f"{new_sec}. ", base_rPr=first_rPr)
+        ins_pos = list(p_el).index(pPr) + 1
+        p_el.insert(ins_pos, prefix_run)
+
+    return clean_title
+
 def process_and_export_docx(file_bytes: bytes, blocks: list[dict], style_cfg: dict) -> tuple[bytes, dict, dict]:
     doc = docx.Document(io.BytesIO(file_bytes))
     orig_paras = list(doc.paragraphs)
@@ -1387,7 +1441,7 @@ def process_and_export_docx(file_bytes: bytes, blocks: list[dict], style_cfg: di
         for p in orig_paras:
             convert_unicode_scripts_in_paragraph(p)
 
-    # 2. Заголовки H1–H3 + закладки + сбор записей для оглавления
+    # 2. Заголовки H1–H3 (сохраняем исходный шрифт, размер и оформление) + закладки
     first_h1_para = None
     toc_entries = []
     sec_p_map = entity_data["p_idx_to_new"]["sec"]
@@ -1400,15 +1454,8 @@ def process_and_export_docx(file_bytes: bytes, blocks: list[dict], style_cfg: di
             level = 1 if role == "H1 (Section)" else (2 if role == "H2 (Subsection)" else 3)
             if level == 1 and first_h1_para is None:
                 first_h1_para = p
-            try:
-                p.style = f"Heading {level}"
-            except Exception:
-                pass
-            _strip_paragraph_numbering(p)
             new_sec = sec_p_map[b["p_idx"]]
-            clean_title = re.sub(r"^\d+(?:\.\d+)*\.?\s*", "", p.text.strip())
-            display_title = f"{new_sec}. {clean_title}" if num_headings else clean_title
-            p.text = display_title
+            clean_title = _update_heading_keep_style(p, level, new_sec, num_headings)
             anchor = "sec_" + new_sec.replace(".", "_")
             add_bookmark_to_paragraph(p, anchor, bm_counter.next())
             toc_entries.append((level, new_sec if num_headings else "", clean_title, anchor))
@@ -1448,10 +1495,6 @@ def process_and_export_docx(file_bytes: bytes, blocks: list[dict], style_cfg: di
     ref_heading_p = None
     if ref_heading_block is not None:
         ref_heading_p = orig_paras[ref_heading_block["p_idx"]]
-        try:
-            ref_heading_p.style = "Heading 1"
-        except Exception:
-            pass
         _strip_paragraph_numbering(ref_heading_p)
         add_bookmark_to_paragraph(ref_heading_p, "sec_references", bm_counter.next())
 
@@ -1476,7 +1519,7 @@ def process_and_export_docx(file_bytes: bytes, blocks: list[dict], style_cfg: di
         elif ref_heading_p is not None:
             insert_anchor_p = doc.add_paragraph()
         else:
-            ref_heading_p = doc.add_paragraph("References", style="Heading 1")
+            ref_heading_p = doc.add_paragraph("References")
             add_bookmark_to_paragraph(ref_heading_p, "sec_references", bm_counter.next())
             insert_anchor_p = doc.add_paragraph()
 
@@ -1499,9 +1542,15 @@ def process_and_export_docx(file_bytes: bytes, blocks: list[dict], style_cfg: di
     # 7. Оглавление (Contents / 0. Contents) перед первым H1 с точками-заполнителями и PAGEREF
     toc_mode = style_cfg.get("toc_mode", "Нет")
     if toc_mode != "Нет" and first_h1_para is not None and toc_entries:
-        toc_h = _insert_paragraph_before(first_h1_para, toc_mode, style="Heading 1")
+        toc_h = _insert_paragraph_before(first_h1_para, toc_mode)
         _strip_paragraph_numbering(toc_h)
         toc_h.paragraph_format.space_after = Pt(6)
+        # Копируем форматирование runs первого заголовка H1 для заголовка оглавления
+        first_h1_r = first_h1_para._p.find(qn("w:r"))
+        if first_h1_r is not None and first_h1_r.find(qn("w:rPr")) is not None:
+            toc_r = toc_h._p.find(qn("w:r"))
+            if toc_r is not None:
+                toc_r.insert(0, copy.deepcopy(first_h1_r.find(qn("w:rPr"))))
 
         all_toc_items = list(toc_entries)
         if ref_heading_p is not None:
