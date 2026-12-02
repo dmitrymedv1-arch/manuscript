@@ -157,28 +157,28 @@ def convert_doc_to_docx(file_bytes: bytes, orig_name: str) -> bytes:
 # ==============================================================================
 
 def _extract_paragraph_text_with_sup_markers(paragraph) -> str:
-    """Читает текст абзаца, помечая нативные надстрочные цитаты как @@SUP[...]@@ для анализа."""
+    """Читает текст абзаца (включая мягкие переносы w:br), помечая нативные надстрочные цитаты как @@SUP[...]@@."""
     parts = []
     for child in paragraph._p:
         if child.tag == qn("w:r"):
-            txt = "".join(t.text for t in child.findall(qn("w:t")) if t.text)
-            if not txt:
-                continue
             rPr = child.find(qn("w:rPr"))
             is_sup = False
             if rPr is not None:
                 va = rPr.find(qn("w:vertAlign"))
                 if va is not None and va.get(qn("w:val")) == "superscript":
                     is_sup = True
-            if is_sup:
-                parts.append(f"@@SUP[{txt}]@@")
-            else:
-                parts.append(txt)
+            for sub in child:
+                if sub.tag == qn("w:t") and sub.text:
+                    parts.append(f"@@SUP[{sub.text}]@@" if is_sup else sub.text)
+                elif sub.tag == qn("w:br"):
+                    parts.append(" ")
         elif child.tag == qn("w:hyperlink"):
             for r in child.findall(qn("w:r")):
-                txt = "".join(t.text for t in r.findall(qn("w:t")) if t.text)
-                if txt:
-                    parts.append(txt)
+                for sub in r:
+                    if sub.tag == qn("w:t") and sub.text:
+                        parts.append(sub.text)
+                    elif sub.tag == qn("w:br"):
+                        parts.append(" ")
     res = "".join(parts)
     res = res.replace("]@@@@SUP[", "")
     return res
@@ -575,7 +575,7 @@ def compute_citation_plan(blocks: list[dict], existing_refs: dict[int, dict], en
     for b in blocks:
         if b["role"] not in ("Body text", "H1 (Section)", "H2 (Subsection)", "H3 (Sub-subsection)"):
             continue
-        m_txt = b["marked_text"]
+        m_txt = b["marked_text"].replace("\u00a0", " ")
         events = []
 
         for m in BRACKET_CIT_RE.finditer(m_txt):
@@ -597,10 +597,11 @@ def compute_citation_plan(blocks: list[dict], existing_refs: dict[int, dict], en
             if new_n:
                 events.append((m.start(), "mention", ("sch", new_n, _expand_panel_letters(m.group(2) or ""))))
 
-        for m in re.finditer(rf"\b(?:Tables?|Таблиц[аы]?)\s+({CAPTION_TOKEN_RE})\b", m_txt, re.IGNORECASE):
-            new_n = tbl_map.get(m.group(1))
-            if new_n:
-                events.append((m.start(), "mention", ("tbl", new_n, [])))
+        for m in re.finditer(rf"\b(?:Tables?|Таблиц[аы]?)\s+({CAPTION_TOKEN_RE})(?:\s*(?:[-–—,]|\b(?:and|и)\b)\s*({CAPTION_TOKEN_RE}))?", m_txt, re.IGNORECASE):
+            for grp_i in (1, 2):
+                tok = m.group(grp_i)
+                if tok and tok in tbl_map:
+                    events.append((m.start(), "mention", ("tbl", tbl_map[tok], [])))
 
         events.sort(key=lambda x: x[0])
         for _, etype, payload in events:
@@ -644,6 +645,7 @@ def compute_citation_plan(blocks: list[dict], existing_refs: dict[int, dict], en
         "dedup_events": dedup_events,
         "unused_old": unused_old,
     }
+    
 
 def compress_nums_to_ranges(nums: list[int]) -> list[tuple[int, int]]:
     if not nums:
@@ -948,9 +950,9 @@ def rewrite_paragraph_crossrefs_and_citations(paragraph, entity_data: dict, cit_
     def is_plain_text_run(el) -> bool:
         if el.tag != qn("w:r"):
             return False
-        if any(el.find(qn(t)) is not None for t in ("w:drawing", "w:object", "w:pict", "w:fldChar", "w:footnoteReference", "w:endnoteReference", "w:tab", "w:br")):
+        if any(el.find(qn(t)) is not None for t in ("w:drawing", "w:object", "w:pict", "w:fldChar", "w:footnoteReference", "w:endnoteReference", "w:tab")):
             return False
-        return bool(el.findall(qn("w:t")))
+        return bool(el.findall(qn("w:t")) or el.findall(qn("w:br")))
 
     for ch in children:
         if ch.tag == qn("w:pPr") or ch.tag in (qn("w:bookmarkStart"), qn("w:bookmarkEnd")):
@@ -990,7 +992,13 @@ def _process_run_segment(runs: list, entity_data: dict, cit_plan: dict, style_cf
             va = rPr.find(qn("w:vertAlign"))
             if va is not None and va.get(qn("w:val")) == "superscript":
                 is_sup = True
-        for c in "".join(t.text or "" for t in r.findall(qn("w:t"))):
+        r_parts = []
+        for sub in r:
+            if sub.tag == qn("w:t") and sub.text:
+                r_parts.append(sub.text)
+            elif sub.tag == qn("w:br"):
+                r_parts.append(" ")
+        for c in "".join(r_parts):
             chars.append(c)
             char_rPr.append(rPr)
             char_sup.append(is_sup)
