@@ -162,28 +162,31 @@ def convert_doc_to_docx(file_bytes: bytes, orig_name: str) -> bytes:
 # ==============================================================================
 
 def _extract_paragraph_text_with_sup_markers(paragraph) -> str:
-    """Читает текст абзаца (включая мягкие переносы w:br), помечая нативные надстрочные цитаты как @@SUP[...]@@."""
+    """Читает текст абзаца (включая мягкие переносы w:br и теги w:sdt), помечая надстрочные цитаты как @@SUP[...]@@."""
     parts = []
-    for child in paragraph._p:
-        if child.tag == qn("w:r"):
-            rPr = child.find(qn("w:rPr"))
-            is_sup = False
-            if rPr is not None:
-                va = rPr.find(qn("w:vertAlign"))
-                if va is not None and va.get(qn("w:val")) == "superscript":
-                    is_sup = True
-            for sub in child:
-                if sub.tag == qn("w:t") and sub.text:
-                    parts.append(f"@@SUP[{sub.text}]@@" if is_sup else sub.text)
-                elif sub.tag == qn("w:br"):
-                    parts.append(" ")
-        elif child.tag == qn("w:hyperlink"):
-            for r in child.findall(qn("w:r")):
-                for sub in r:
+
+    def _walk(el):
+        for child in el:
+            if child.tag == qn("w:sdt"):
+                sdt_c = child.find(qn("w:sdtContent"))
+                if sdt_c is not None:
+                    _walk(sdt_c)
+            elif child.tag == qn("w:r"):
+                rPr = child.find(qn("w:rPr"))
+                is_sup = False
+                if rPr is not None:
+                    va = rPr.find(qn("w:vertAlign"))
+                    if va is not None and va.get(qn("w:val")) == "superscript":
+                        is_sup = True
+                for sub in child:
                     if sub.tag == qn("w:t") and sub.text:
-                        parts.append(sub.text)
+                        parts.append(f"@@SUP[{sub.text}]@@" if is_sup else sub.text)
                     elif sub.tag == qn("w:br"):
                         parts.append(" ")
+            elif child.tag == qn("w:hyperlink"):
+                _walk(child)
+
+    _walk(paragraph._p)
     res = "".join(parts)
     res = res.replace("]@@@@SUP[", "")
     return res
@@ -1022,9 +1025,28 @@ def format_caption_paragraph(paragraph, kind: str, new_num: int, style_cfg: dict
     add_bookmark_to_paragraph(paragraph, f"{kind}_{new_num}", bm_counter.next())
 
 
+def _flatten_paragraph_children(p_el) -> list:
+    """Извлекает дочерние элементы абзаца, разворачивая теги w:sdt и старые внутренние w:hyperlink."""
+    flat = []
+    for ch in list(p_el):
+        if ch.tag == qn("w:sdt"):
+            sdt_content = ch.find(qn("w:sdtContent"))
+            if sdt_content is not None:
+                flat.extend(_flatten_paragraph_children(sdt_content))
+        elif ch.tag == qn("w:hyperlink") and ch.get(qn("w:anchor")):
+            # Старую внутреннюю гиперссылку разворачиваем в обычные runs для пересборки
+            for sub in list(ch):
+                if sub.tag == qn("w:r"):
+                    flat.append(sub)
+        else:
+            flat.append(ch)
+    return flat
+
+
 def rewrite_paragraph_crossrefs_and_citations(paragraph, entity_data: dict, cit_plan: dict, style_cfg: dict):
     p_el = paragraph._p
-    children = list(p_el)
+    orig_children = list(p_el)
+    children = _flatten_paragraph_children(p_el)
     segments = []
     curr_runs = []
 
@@ -1058,7 +1080,7 @@ def rewrite_paragraph_crossrefs_and_citations(paragraph, entity_data: dict, cit_
         else:
             new_children.extend(_process_run_segment(payload, entity_data, cit_plan, style_cfg))
 
-    for ch in children:
+    for ch in orig_children:
         p_el.remove(ch)
     for ch in new_children:
         p_el.append(ch)
@@ -1407,19 +1429,14 @@ def process_and_export_docx(file_bytes: bytes, blocks: list[dict], style_cfg: di
         if b["role"] == "Body text":
             rewrite_paragraph_crossrefs_and_citations(orig_paras[b["p_idx"]], entity_data, cit_plan, style_cfg)
 
-    # 5б. Ячейки таблиц (Unicode sub/sup + перенумерация и кликабельные ссылки внутри таблиц)
-    seen_tcs = set()
+    # 5б. Ячейки таблиц (Unicode sub/sup + перенумерация и кликабельные ссылки внутри всех таблиц)
     convert_uni = bool(style_cfg.get("convert_unicode_scripts", True))
-    for tbl in doc.tables:
-        for row in tbl.rows:
-            for cell in row.cells:
-                if id(cell._tc) in seen_tcs:
-                    continue
-                seen_tcs.add(id(cell._tc))
-                for cp in cell.paragraphs:
-                    if convert_uni:
-                        convert_unicode_scripts_in_paragraph(cp)
-                    rewrite_paragraph_crossrefs_and_citations(cp, entity_data, cit_plan, style_cfg)
+    for tc in doc.element.body.iter(qn("w:tc")):
+        for p_el in tc.findall(qn("w:p")):
+            cp = docx.text.paragraph.Paragraph(p_el, doc)
+            if convert_uni:
+                convert_unicode_scripts_in_paragraph(cp)
+            rewrite_paragraph_crossrefs_and_citations(cp, entity_data, cit_plan, style_cfg)
 
     # 6. Пересборка раздела References (через ref_formatter + Crossref)
     ref_blocks = [b for b in blocks if b["role"] == "References"]
