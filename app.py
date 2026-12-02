@@ -73,6 +73,11 @@ DEFAULT_JOURNAL_STYLE = {
     "cit_style": "brackets",  # "brackets" | "sup" | "sup_parens"
     "cit_comma_space": True,  # [1, 2, 5] vs [1,2,5]
     "cit_punct_pos": "before",  # "before" (...xxx [1].) | "after" (...xxx.^[1])
+    # Цитирования
+    "cit_input_mode": "brackets",  # "brackets" | "superscript"
+    "cit_style": "brackets",  # "brackets" | "sup" | "sup_parens"
+    "cit_comma_space": True,  # [1, 2, 5] vs [1,2,5]
+    "cit_punct_pos": "before",  # "before" (...xxx [1].) | "after" (...xxx.^[1])
     # Список литературы
     "ref_num_format": "[{n}]\t",  # "{n}.\t" | "{n}\t" | "{n})\t" | "[{n}]\t"
     "ref_style": copy.deepcopy(ref_formatter.DEFAULT_REF_STYLE_CONFIG),
@@ -463,16 +468,72 @@ BRACKET_CIT_RE = re.compile(
 SUP_CIT_RE = re.compile(r"@@SUP\[\(?(\d+(?:\s*[-–—,]\s*\d+)*)\)?\]@@(?![A-Z])")
 
 
-def extract_citations_from_marked_text(marked_text: str) -> list[dict]:
+_UNIT_BEFORE_SUP_RE = re.compile(
+    r"(?:^|[\s(/·\-–—])(?:[nμµmc kMG]?[WVAFJSΩ]|eV|[kMG]?Hz|[nμµmc kM]?m|[nμµmk]?g|[nμµm]?L|mol|mmol|μmol|Pa|kPa|MPa|GPa|bar|atm|min|h|s|M|N)$"
+)
+
+
+def _is_scientific_superscript(sup_text: str, left_context: str, right_context: str) -> bool:
+    """
+    Возвращает True, если надстрочный фрагмент является степенью, зарядом, изотопом или градусом,
+    а не библиографической ссылкой.
+    """
+    s = sup_text.strip()
+    if not s:
+        return True
+
+    # 1. Знаки заряда/степени/дроби (+, -, −, /) или одиночный ноль (градус)
+    if any(ch in s for ch in "+-−/"):
+        return True
+    if s == "0":
+        return True
+
+    # Должен соответствовать формату номеров ссылок: 1, 1–5, (1, 2)
+    if not re.fullmatch(r"\(?\d+(?:\s*[-–—,]\s*\d+)*\)?", s):
+        return True
+
+    # 2. Непосредственно слева стоит цифра (например, 10^4, 2^8)
+    if left_context and left_context[-1].isdigit():
+        return True
+
+    # 3. Непосредственно слева стоит единица измерения (cm^2, s^-1, M^-1, m^3) или слэш (g/cm^3)
+    if left_context and not left_context[-1].isspace():
+        if left_context[-1] == "/":
+            return True
+        if _UNIT_BEFORE_SUP_RE.search(left_context):
+            return True
+
+    # 4. Непосредственно справа стоит заглавная буква элемента (изотопы ¹H, ¹³C, ³¹P) или знак заряда
+    if right_context:
+        first_r = right_context[0]
+        if first_r.isupper() or first_r in "+-−":
+            return True
+
+    return False
+
+
+def extract_citations_from_marked_text(marked_text: str, allow_superscript: bool = False) -> list[dict]:
+    """
+    Извлекает все цитирования из размеченного текста в порядке появления.
+    Если allow_superscript=False, надстрочные индексы игнорируются полностью.
+    """
     found = []
     for m in BRACKET_CIT_RE.finditer(marked_text):
         items = parse_citation_payload(m.group(1))
         if items:
             found.append((m.start(), items))
-    for m in SUP_CIT_RE.finditer(marked_text):
-        items = parse_citation_payload(m.group(1))
-        if items:
-            found.append((m.start(), items))
+
+    if allow_superscript:
+        for m in SUP_CIT_RE.finditer(marked_text):
+            raw_inner = m.group(1)
+            left_ctx = marked_text[: m.start()]
+            right_ctx = marked_text[m.end() :]
+            if _is_scientific_superscript(raw_inner, left_ctx, right_ctx):
+                continue
+            items = parse_citation_payload(raw_inner)
+            if items:
+                found.append((m.start(), items))
+
     found.sort(key=lambda x: x[0])
     result = []
     for _, items in found:
@@ -493,8 +554,15 @@ def _expand_panel_letters(spec: str) -> list[str]:
     return letters
 
 
-def compute_citation_plan(blocks: list[dict], existing_refs: dict[int, dict], entity_data: dict) -> dict:
+def compute_citation_plan(
+    blocks: list[dict],
+    existing_refs: dict[int, dict],
+    entity_data: dict,
+    style_cfg: dict | None = None,
+) -> dict:
     """Проходит по тексту в порядке чтения с учётом панелей (Fig. 1a / 1b), ячеек таблиц и дедупликации по DOI."""
+    allow_sup = (style_cfg or {}).get("cit_input_mode", "brackets") == "superscript"
+
     doi_to_old_num: dict[str, int] = {}
     for num, info in existing_refs.items():
         if info["doi"] and info["doi"] not in doi_to_old_num:
@@ -549,23 +617,23 @@ def compute_citation_plan(blocks: list[dict], existing_refs: dict[int, dict], en
         if not panel_letters:
             if (kind, new_num, "_all") not in scanned_panels:
                 scanned_panels.add((kind, new_num, "_all"))
-                for it in extract_citations_from_marked_text(pdict["_all"]):
+                for it in extract_citations_from_marked_text(pdict["_all"], allow_superscript=allow_sup):
                     register_item(it)
         else:
             if "_pre" in pdict and (kind, new_num, "_pre") not in scanned_panels:
                 scanned_panels.add((kind, new_num, "_pre"))
-                for it in extract_citations_from_marked_text(pdict["_pre"]):
+                for it in extract_citations_from_marked_text(pdict["_pre"], allow_superscript=allow_sup):
                     register_item(it)
             for ltr in panel_letters:
                 if ltr in pdict and (kind, new_num, ltr) not in scanned_panels:
                     scanned_panels.add((kind, new_num, ltr))
-                    for it in extract_citations_from_marked_text(pdict[ltr]):
+                    for it in extract_citations_from_marked_text(pdict[ltr], allow_superscript=allow_sup):
                         register_item(it)
 
         if kind == "tbl" and new_num not in scanned_table_bodies:
             scanned_table_bodies.add(new_num)
             for cell_line in table_bodies.get(new_num, []):
-                for it in extract_citations_from_marked_text(cell_line):
+                for it in extract_citations_from_marked_text(cell_line, allow_superscript=allow_sup):
                     register_item(it)
 
     fig_map = entity_data["maps"]["fig"]
@@ -585,10 +653,15 @@ def compute_citation_plan(blocks: list[dict], existing_refs: dict[int, dict], en
             items = parse_citation_payload(m.group(1))
             if items:
                 events.append((m.start(), "cit", items))
-        for m in SUP_CIT_RE.finditer(m_txt):
-            items = parse_citation_payload(m.group(1))
-            if items:
-                events.append((m.start(), "cit", items))
+
+        if allow_sup:
+            for m in SUP_CIT_RE.finditer(m_txt):
+                raw_inner = m.group(1)
+                if _is_scientific_superscript(raw_inner, m_txt[: m.start()], m_txt[m.end() :]):
+                    continue
+                items = parse_citation_payload(raw_inner)
+                if items:
+                    events.append((m.start(), "cit", items))
 
         for m in re.finditer(fig_pat, m_txt, re.IGNORECASE):
             new_n = fig_map.get(m.group(1))
@@ -1063,33 +1136,34 @@ def _process_run_segment(runs: list, entity_data: dict, cit_plan: dict, style_cf
         if new_s:
             mark_if_free(m.start(), m.end(), [_make_hyperlink_el("sec_" + new_s.replace(".", "_"), f"{sec_pref} {new_s}", style_cfg, base_rPr=char_rPr[m.start()])])
 
+    allow_sup = style_cfg.get("cit_input_mode", "brackets") == "superscript"
     punct_pos = style_cfg.get("cit_punct_pos", "before")
     cit_style = style_cfg.get("cit_style", "brackets")
     cit_matches = []
 
+    # 6a. Квадратные скобки / DOI (активно всегда)
     for m in BRACKET_CIT_RE.finditer(full_text):
         if not any(occupied[m.start():m.end()]):
             items = parse_citation_payload(m.group(1))
             if items:
                 cit_matches.append((m.start(), m.end(), items))
 
-    i, n_len = 0, len(full_text)
-    while i < n_len:
-        if char_sup[i] and not occupied[i]:
-            j = i
-            while j < n_len and char_sup[j] and not occupied[j]:
-                j += 1
-            sub_s = full_text[i:j].strip()
-            # Не трогаем надстрочные изотопы и заряды вида ¹H, ¹³C, ²⁺, ³⁻
-            next_ch = full_text[j] if j < n_len else ""
-            is_isotope_or_charge = bool(next_ch and next_ch.isupper()) or any(c in sub_s for c in "+-−")
-            if not is_isotope_or_charge and re.fullmatch(r"\(?\d+(?:\s*[-–—,]\s*\d+)*\)?", sub_s):
-                items = parse_citation_payload(sub_s.strip("()"))
-                if items:
-                    cit_matches.append((i, j, items))
-            i = j
-        else:
-            i += 1
+    # 6b. Нативные надстрочные цитаты (только если в настройках выбран входной режим "superscript")
+    if allow_sup:
+        i, n_len = 0, len(full_text)
+        while i < n_len:
+            if char_sup[i] and not occupied[i]:
+                j = i
+                while j < n_len and char_sup[j] and not occupied[j]:
+                    j += 1
+                sub_s = full_text[i:j].strip()
+                if not _is_scientific_superscript(sub_s, full_text[:i], full_text[j:]):
+                    items = parse_citation_payload(sub_s.strip("()"))
+                    if items:
+                        cit_matches.append((i, j, items))
+                i = j
+            else:
+                i += 1
 
     for s, e, items in cit_matches:
         new_nums = resolve_citation_items_to_new_nums(items, cit_plan)
@@ -1281,7 +1355,7 @@ def process_and_export_docx(file_bytes: bytes, blocks: list[dict], style_cfg: di
 
     existing_refs = detect_existing_references(blocks)
     entity_data = build_all_entity_maps(blocks)
-    cit_plan = compute_citation_plan(blocks, existing_refs, entity_data)
+    cit_plan = compute_citation_plan(blocks, existing_refs, entity_data, style_cfg)
 
     # 1. Конвертация Unicode sub/sup во всех абзацах
     if style_cfg.get("convert_unicode_scripts", True):
@@ -1517,11 +1591,12 @@ def render_tab_style():
 
     cfg = st.session_state.style_cfg
     with st.form("form_journal_style"):
-        c1, c2, c3, c4 = st.columns(4)
+        c1, c2, c3, c4, c5 = st.columns([2, 1, 1.3, 1.3, 1.2])
         cfg["preset_name"] = c1.text_input("Название профиля", value=cfg["preset_name"])
         cfg["link_color"] = c2.color_picker("Цвет гиперссылок", value=cfg["link_color"])
-        cfg["link_bold"] = c3.checkbox("Жирные ссылки", value=cfg["link_bold"])
-        cfg["link_underline"] = c4.checkbox("Подчёркивание ссылок", value=cfg["link_underline"])
+        cfg["obj_link_bold"] = c3.checkbox("Жирные рис./табл./ур. в тексте", value=bool(cfg.get("obj_link_bold", True)))
+        cfg["link_bold"] = c4.checkbox("Жирные ссылки [1–5]", value=bool(cfg.get("link_bold", False)))
+        cfg["link_underline"] = c5.checkbox("Подчёркивание ссылок", value=bool(cfg.get("link_underline", False)))
 
         st.markdown("**Заголовки, оглавление и Юникод**")
         h1, h2, h3 = st.columns(3)
@@ -1557,11 +1632,25 @@ def render_tab_style():
         cfg["eq_ref_prefix"] = e4.text_input("Ссылка на уравнение", value=cfg["eq_ref_prefix"])
 
         st.markdown("**Цитирования и нумерация References**")
-        q1, q2, q3, q4 = st.columns(4)
+        q0, q1, q2, q3, q4 = st.columns([1.3, 1.2, 1, 1.3, 1])
+        in_opts = ["brackets", "superscript"]
+        in_labels = {
+            "brackets": "В исходнике: [1–5] / [DOI]",
+            "superscript": "В исходнике: надстрочные ¹⁻⁵",
+        }
+        curr_in = cfg.get("cit_input_mode", "brackets")
+        cfg["cit_input_mode"] = q0.selectbox(
+            "Ссылки в исходном файле",
+            in_opts,
+            index=in_opts.index(curr_in) if curr_in in in_opts else 0,
+            format_func=lambda x: in_labels[x],
+            help="Если в исходном .docx ссылки в квадратных скобках, надстрочные степени (10⁴, ¹H, cm²) не будут затрагиваться.",
+        )
+
         cit_opts = ["brackets", "sup", "sup_parens"]
         cit_labels = {"brackets": "[1–5]", "sup": "¹⁻⁵ (надстроч.)", "sup_parens": "⁽¹⁻⁵⁾ (надстроч. в скобках)"}
-        cfg["cit_style"] = q1.selectbox("Формат цитирования", cit_opts, index=cit_opts.index(cfg["cit_style"]), format_func=lambda x: cit_labels[x])
-        cfg["cit_comma_space"] = q2.checkbox("Пробел после запятой ([1, 2])", value=cfg["cit_comma_space"])
+        cfg["cit_style"] = q1.selectbox("Итоговый формат ссылок", cit_opts, index=cit_opts.index(cfg["cit_style"]), format_func=lambda x: cit_labels[x])
+        cfg["cit_comma_space"] = q2.checkbox("Пробел ([1, 2])", value=cfg["cit_comma_space"])
         cfg["cit_punct_pos"] = q3.selectbox(
             "Положение относительно знаков",
             ["before", "after"],
@@ -1640,7 +1729,6 @@ def render_tab_style():
         unsafe_allow_html=True,
     )
 
-
 def render_tab_upload_and_tag():
     up = st.file_uploader("Загрузить рукопись (.doc / .docx)", type=["docx", "doc"])
     if up is not None and st.button("Распарсить документ", type="primary"):
@@ -1713,7 +1801,7 @@ def render_tab_renumber_preview():
 
     existing_refs = detect_existing_references(blocks)
     entity_data = build_all_entity_maps(blocks)
-    cit_plan = compute_citation_plan(blocks, existing_refs, entity_data)
+    cit_plan = compute_citation_plan(blocks, existing_refs, entity_data, st.session_state.style_cfg)
 
     st.subheader("Карта перенумерации объектов (Figures, Schemes, Tables, Equations)")
     cols = st.columns(4)
