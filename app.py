@@ -232,24 +232,70 @@ def parse_docx_structure(file_bytes: bytes) -> list[dict]:
     blocks = []
     in_refs = False
 
-    for idx, p in enumerate(doc.paragraphs):
-        raw = p.text.strip()
-        has_eq = _has_equation_xml(p)
-        style_name = p.style.name if p.style else ""
-        role = _auto_detect_role(raw, style_name, has_eq, in_refs)
-        if role == "References heading":
-            in_refs = True
-        elif not raw and not has_eq:
-            role = "Ignore"
+    # Собираем порядок абзацев и таблиц в теле документа
+    body_items = []
+    p_counter = 0
+    t_counter = 0
+    for child in doc.element.body:
+        if child.tag == qn("w:p"):
+            body_items.append(("p", p_counter, doc.paragraphs[p_counter]))
+            p_counter += 1
+        elif child.tag == qn("w:tbl"):
+            body_items.append(("tbl", t_counter, doc.tables[t_counter]))
+            t_counter += 1
 
-        blocks.append({
-            "p_idx": idx,
-            "id": idx + 1,
-            "role": role,
-            "raw_text": raw,
-            "marked_text": _extract_paragraph_text_with_sup_markers(p),
-            "has_eq": has_eq,
-        })
+    table_cell_texts: dict[int, list[str]] = {}
+    for _, t_idx, tbl in body_items:
+        seen_tcs = set()
+        t_lines = []
+        for row in tbl.rows:
+            for cell in row.cells:
+                if id(cell._tc) in seen_tcs:
+                    continue
+                seen_tcs.add(id(cell._tc))
+                for cp in cell.paragraphs:
+                    m_txt = _extract_paragraph_text_with_sup_markers(cp).strip()
+                    if m_txt:
+                        t_lines.append(m_txt)
+        table_cell_texts[t_idx] = t_lines
+
+    last_table_cap_block = None
+    unassigned_tables = list(range(t_counter))
+
+    for kind, idx, obj in body_items:
+        if kind == "p":
+            raw = obj.text.strip()
+            has_eq = _has_equation_xml(obj)
+            style_name = obj.style.name if obj.style else ""
+            role = _auto_detect_role(raw, style_name, has_eq, in_refs)
+            if role == "References heading":
+                in_refs = True
+            elif not raw and not has_eq:
+                role = "Ignore"
+
+            blk = {
+                "p_idx": idx,
+                "id": idx + 1,
+                "role": role,
+                "raw_text": raw,
+                "marked_text": _extract_paragraph_text_with_sup_markers(obj),
+                "has_eq": has_eq,
+                "table_marked_lines": [],
+            }
+            if role == "Table caption":
+                last_table_cap_block = blk
+            blocks.append(blk)
+        elif kind == "tbl":
+            if last_table_cap_block is not None and not last_table_cap_block["table_marked_lines"]:
+                last_table_cap_block["table_marked_lines"] = table_cell_texts.get(idx, [])
+                if idx in unassigned_tables:
+                    unassigned_tables.remove(idx)
+
+    # Если таблица шла до своей подписи — привязываем оставшиеся по порядку
+    tbl_cap_blocks = [b for b in blocks if b["role"] == "Table caption" and not b["table_marked_lines"]]
+    for blk, t_idx in zip(tbl_cap_blocks, unassigned_tables):
+        blk["table_marked_lines"] = table_cell_texts.get(t_idx, [])
+
     return blocks
 
 
@@ -446,17 +492,20 @@ def _expand_panel_letters(spec: str) -> list[str]:
 
 
 def compute_citation_plan(blocks: list[dict], existing_refs: dict[int, dict], entity_data: dict) -> dict:
-    """Проходит по тексту в порядке чтения с учётом панелей (Fig. 1a / 1b) и дедупликации по DOI."""
+    """Проходит по тексту в порядке чтения с учётом панелей (Fig. 1a / 1b), ячеек таблиц и дедупликации по DOI."""
     doi_to_old_num: dict[str, int] = {}
     for num, info in existing_refs.items():
         if info["doi"] and info["doi"] not in doi_to_old_num:
             doi_to_old_num[info["doi"]] = num
 
     cap_panels = {"fig": {}, "sch": {}, "tbl": {}}
+    table_bodies: dict[int, list[str]] = {}
     for kind in ("fig", "sch", "tbl"):
         for item in entity_data["lists"][kind]:
             blk = blocks[item["p_idx"]]
             cap_panels[kind][item["new"]] = parse_caption_panels(blk["marked_text"])
+            if kind == "tbl":
+                table_bodies[item["new"]] = blk.get("table_marked_lines", [])
 
     ordered_keys: list[tuple[str, object]] = []
     key_to_new: dict[tuple[str, object], int] = {}
@@ -489,6 +538,7 @@ def compute_citation_plan(blocks: list[dict], existing_refs: dict[int, dict], en
                 ordered_keys.append(key)
 
     scanned_panels: set[tuple[str, int, str]] = set()
+    scanned_table_bodies: set[int] = set()
 
     def scan_caption_for_mention(kind: str, new_num: int, panel_letters: list[str]):
         if new_num not in cap_panels[kind]:
@@ -509,6 +559,12 @@ def compute_citation_plan(blocks: list[dict], existing_refs: dict[int, dict], en
                     scanned_panels.add((kind, new_num, ltr))
                     for it in extract_citations_from_marked_text(pdict[ltr]):
                         register_item(it)
+
+        if kind == "tbl" and new_num not in scanned_table_bodies:
+            scanned_table_bodies.add(new_num)
+            for cell_line in table_bodies.get(new_num, []):
+                for it in extract_citations_from_marked_text(cell_line):
+                    register_item(it)
 
     fig_map = entity_data["maps"]["fig"]
     sch_map = entity_data["maps"]["sch"]
@@ -586,7 +642,6 @@ def compute_citation_plan(blocks: list[dict], existing_refs: dict[int, dict], en
         "dedup_events": dedup_events,
         "unused_old": unused_old,
     }
-
 
 def compress_nums_to_ranges(nums: list[int]) -> list[tuple[int, int]]:
     if not nums:
@@ -1256,6 +1311,20 @@ def process_and_export_docx(file_bytes: bytes, blocks: list[dict], style_cfg: di
         if b["role"] == "Body text":
             rewrite_paragraph_crossrefs_and_citations(orig_paras[b["p_idx"]], entity_data, cit_plan, style_cfg)
 
+    # 5б. Ячейки таблиц (Unicode sub/sup + перенумерация и кликабельные ссылки внутри таблиц)
+    seen_tcs = set()
+    convert_uni = bool(style_cfg.get("convert_unicode_scripts", True))
+    for tbl in doc.tables:
+        for row in tbl.rows:
+            for cell in row.cells:
+                if id(cell._tc) in seen_tcs:
+                    continue
+                seen_tcs.add(id(cell._tc))
+                for cp in cell.paragraphs:
+                    if convert_uni:
+                        convert_unicode_scripts_in_paragraph(cp)
+                    rewrite_paragraph_crossrefs_and_citations(cp, entity_data, cit_plan, style_cfg)
+
     # 6. Пересборка раздела References (через ref_formatter + Crossref)
     ref_blocks = [b for b in blocks if b["role"] == "References"]
     ref_heading_block = next((b for b in blocks if b["role"] == "References heading"), None)
@@ -1330,12 +1399,10 @@ def process_and_export_docx(file_bytes: bytes, blocks: list[dict], style_cfg: di
             tp = _insert_paragraph_before(first_h1_para)
             _append_toc_entry_line(tp, level, num_s, title_s, anchor, style_cfg, text_w_twips)
 
-        # Пустой абзац-разделитель между оглавлением и 1-м разделом
         spacer_p = _insert_paragraph_before(first_h1_para)
         spacer_p.paragraph_format.space_before = Pt(6)
         spacer_p.paragraph_format.space_after = Pt(6)
 
-        # Включаем автообновление полей PAGEREF при открытии документа в Word
         settings_el = doc.settings.element
         if settings_el.find(qn("w:updateFields")) is None:
             upd = OxmlElement("w:updateFields")
