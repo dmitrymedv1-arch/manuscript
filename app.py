@@ -245,7 +245,9 @@ def parse_docx_structure(file_bytes: bytes) -> list[dict]:
             t_counter += 1
 
     table_cell_texts: dict[int, list[str]] = {}
-    for _, t_idx, tbl in body_items:
+    for kind, t_idx, tbl in body_items:
+        if kind != "tbl":
+            continue
         seen_tcs = set()
         t_lines = []
         for row in tbl.rows:
