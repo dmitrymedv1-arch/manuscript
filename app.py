@@ -1514,6 +1514,10 @@ def process_and_export_docx(file_bytes: bytes, blocks: list[dict], style_cfg: di
 # 6. ДИАГНОСТИКА
 # ==============================================================================
 
+def _nat_token_key(tok: str):
+    return [int(p) if p.isdigit() else p.lower() for p in re.split(r"(\d+)", str(tok))]
+
+
 def run_diagnostics(blocks: list[dict], entity_data: dict, cit_plan: dict) -> list[tuple[str, str]]:
     issues = []
     fig_map = entity_data["maps"]["fig"]
@@ -1586,7 +1590,7 @@ def run_diagnostics(blocks: list[dict], entity_data: dict, cit_plan: dict) -> li
         all_new = {item["new"] for item in entity_data["lists"][kind]}
         for n in sorted(all_new - cited[kind]):
             issues.append(("warning", f"{label} {n}: есть подпись, но нет упоминания в основном тексте."))
-        for tok in sorted(missing_targets[kind]):
+        for tok in sorted(missing_targets[kind], key=_nat_token_key):
             issues.append(("error", f"{label} {tok}: упомянут в тексте, но подпись не найдена."))
 
     if cit_plan["new_dois"]:
@@ -1605,7 +1609,6 @@ def run_diagnostics(blocks: list[dict], entity_data: dict, cit_plan: dict) -> li
     if not any(lvl in ("error", "warning") for lvl, _ in issues):
         issues.append(("success", "Критичных проблем парности и нумерации не обнаружено."))
     return issues
-
 
 # ==============================================================================
 # 7. ИНТЕРФЕЙС STREAMLIT (4 ВКЛАДКИ)
