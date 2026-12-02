@@ -1087,6 +1087,7 @@ def _insert_paragraph_before(paragraph, text: str = "", style: str | None = None
 
 def process_and_export_docx(file_bytes: bytes, blocks: list[dict], style_cfg: dict) -> tuple[bytes, dict, dict]:
     doc = docx.Document(io.BytesIO(file_bytes))
+    orig_paras = list(doc.paragraphs)
     bm_counter = BookmarkCounter(start=100)
     text_w_twips = _get_text_width_twips(doc)
 
@@ -1096,7 +1097,7 @@ def process_and_export_docx(file_bytes: bytes, blocks: list[dict], style_cfg: di
 
     # 1. Конвертация Unicode sub/sup во всех абзацах
     if style_cfg.get("convert_unicode_scripts", True):
-        for p in doc.paragraphs:
+        for p in orig_paras:
             convert_unicode_scripts_in_paragraph(p)
 
     # 2. Заголовки H1–H3 + закладки
@@ -1106,7 +1107,7 @@ def process_and_export_docx(file_bytes: bytes, blocks: list[dict], style_cfg: di
 
     for b in blocks:
         role = b["role"]
-        p = doc.paragraphs[b["p_idx"]]
+        p = orig_paras[b["p_idx"]]
         if role in ("H1 (Section)", "H2 (Subsection)", "H3 (Sub-subsection)"):
             level = 1 if role == "H1 (Section)" else (2 if role == "H2 (Subsection)" else 3)
             if level == 1 and first_h1_para is None:
@@ -1125,19 +1126,19 @@ def process_and_export_docx(file_bytes: bytes, blocks: list[dict], style_cfg: di
 
     # 3. Уравнения
     for p_idx, eq_num in entity_data["p_idx_to_new"]["eq"].items():
-        format_equation_paragraph(doc.paragraphs[p_idx], eq_num, style_cfg, text_w_twips, bm_counter)
+        format_equation_paragraph(orig_paras[p_idx], eq_num, style_cfg, text_w_twips, bm_counter)
 
     # 4. Подписи рисунков, схем, таблиц + ссылки внутри подписей
     for kind in ("fig", "sch", "tbl"):
         for p_idx, new_n in entity_data["p_idx_to_new"][kind].items():
-            p = doc.paragraphs[p_idx]
+            p = orig_paras[p_idx]
             format_caption_paragraph(p, kind, new_n, style_cfg, bm_counter)
             rewrite_paragraph_crossrefs_and_citations(p, entity_data, cit_plan, style_cfg)
 
     # 5. Основной текст
     for b in blocks:
         if b["role"] == "Body text":
-            rewrite_paragraph_crossrefs_and_citations(doc.paragraphs[b["p_idx"]], entity_data, cit_plan, style_cfg)
+            rewrite_paragraph_crossrefs_and_citations(orig_paras[b["p_idx"]], entity_data, cit_plan, style_cfg)
 
     # 6. Оглавление (Contents / 0. Contents) перед первым H1
     toc_mode = style_cfg.get("toc_mode", "Нет")
@@ -1169,10 +1170,11 @@ def process_and_export_docx(file_bytes: bytes, blocks: list[dict], style_cfg: di
             pbar.empty()
 
         if ref_blocks:
-            first_ref_p = doc.paragraphs[ref_blocks[0]["p_idx"]]
+            first_ref_p = orig_paras[ref_blocks[0]["p_idx"]]
             for rb in ref_blocks[1:]:
-                p_del = doc.paragraphs[rb["p_idx"]]._p
-                p_del.getparent().remove(p_del)
+                p_del = orig_paras[rb["p_idx"]]._p
+                if p_del.getparent() is not None:
+                    p_del.getparent().remove(p_del)
             insert_anchor_p = first_ref_p
         elif ref_heading_block is not None:
             insert_anchor_p = doc.add_paragraph()
