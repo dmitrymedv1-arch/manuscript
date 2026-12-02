@@ -460,7 +460,7 @@ BRACKET_CIT_RE = re.compile(
     re.IGNORECASE,
 )
 
-SUP_CIT_RE = re.compile(r"@@SUP\[\(?(\d+(?:\s*[-–—,]\s*\d+)*)\)?\]@@")
+SUP_CIT_RE = re.compile(r"@@SUP\[\(?(\d+(?:\s*[-–—,]\s*\d+)*)\)?\]@@(?![A-Z])")
 
 
 def extract_citations_from_marked_text(marked_text: str) -> list[dict]:
@@ -572,6 +572,9 @@ def compute_citation_plan(blocks: list[dict], existing_refs: dict[int, dict], en
     sch_map = entity_data["maps"]["sch"]
     tbl_map = entity_data["maps"]["tbl"]
 
+    fig_pat = rf"\b(?:Figures?|Figs?\.?)\s+({CAPTION_TOKEN_RE})(?:\s*\(([a-z](?:\s*[-–,]\s*[a-z])*)\)|([a-z](?:[-–,][a-z])*))?\b"
+    sch_pat = rf"\b(?:Schemes?|Схем[аы]?)\s+({CAPTION_TOKEN_RE})(?:\s*\(([a-z](?:\s*[-–,]\s*[a-z])*)\)|([a-z](?:[-–,][a-z])*))?\b"
+
     for b in blocks:
         if b["role"] not in ("Body text", "H1 (Section)", "H2 (Subsection)", "H3 (Sub-subsection)"):
             continue
@@ -587,15 +590,17 @@ def compute_citation_plan(blocks: list[dict], existing_refs: dict[int, dict], en
             if items:
                 events.append((m.start(), "cit", items))
 
-        for m in re.finditer(rf"\b(?:Figures?|Figs?\.)\s+({CAPTION_TOKEN_RE})(?:\s*\(?([a-z](?:\s*[-–,]\s*[a-z])*)\)?)?", m_txt, re.IGNORECASE):
+        for m in re.finditer(fig_pat, m_txt, re.IGNORECASE):
             new_n = fig_map.get(m.group(1))
             if new_n:
-                events.append((m.start(), "mention", ("fig", new_n, _expand_panel_letters(m.group(2) or ""))))
+                panel_raw = m.group(2) or m.group(3) or ""
+                events.append((m.start(), "mention", ("fig", new_n, _expand_panel_letters(panel_raw))))
 
-        for m in re.finditer(rf"\b(?:Schemes?|Схем[аы]?)\s+({CAPTION_TOKEN_RE})(?:\s*\(?([a-z](?:\s*[-–,]\s*[a-z])*)\)?)?", m_txt, re.IGNORECASE):
+        for m in re.finditer(sch_pat, m_txt, re.IGNORECASE):
             new_n = sch_map.get(m.group(1))
             if new_n:
-                events.append((m.start(), "mention", ("sch", new_n, _expand_panel_letters(m.group(2) or ""))))
+                panel_raw = m.group(2) or m.group(3) or ""
+                events.append((m.start(), "mention", ("sch", new_n, _expand_panel_letters(panel_raw))))
 
         for m in re.finditer(rf"\b(?:Tables?|Таблиц[аы]?)\s+({CAPTION_TOKEN_RE})(?:\s*(?:[-–—,]|\b(?:and|и)\b)\s*({CAPTION_TOKEN_RE}))?", m_txt, re.IGNORECASE):
             for grp_i in (1, 2):
@@ -1031,17 +1036,19 @@ def _process_run_segment(runs: list, entity_data: dict, cit_plan: dict, style_cf
             mark_if_free(m.start(), m.end(), [_make_hyperlink_el(f"eq_{new_n}", f"{eq_pref} {eq_fmt.format(n=new_n)}", style_cfg, base_rPr=char_rPr[m.start()])])
 
     fig_pref = style_cfg.get("fig_ref_prefix", "Fig.")
-    for m in re.finditer(rf"\b(?:Figures?|Figs?\.?)\s+({CAPTION_TOKEN_RE})(?:\s*\(?([a-z](?:\s*[-–,]\s*[a-z])*)\)?)?", full_text, re.IGNORECASE):
+    fig_pat = rf"\b(?:Figures?|Figs?\.?)\s+({CAPTION_TOKEN_RE})(?:\s*\(([a-z](?:\s*[-–,]\s*[a-z])*)\)|([a-z](?:[-–,][a-z])*))?\b"
+    for m in re.finditer(fig_pat, full_text, re.IGNORECASE):
         new_n = fig_map.get(m.group(1))
         if new_n:
-            panel = (m.group(2) or "").replace(" ", "")
+            panel = (m.group(2) or m.group(3) or "").replace(" ", "")
             mark_if_free(m.start(), m.end(), [_make_hyperlink_el(f"fig_{new_n}", f"{fig_pref} {new_n}{panel}", style_cfg, base_rPr=char_rPr[m.start()])])
 
     sch_pref = style_cfg.get("sch_ref_prefix", "Scheme")
-    for m in re.finditer(rf"\b(?:Schemes?|Схем[аы]?)\s+({CAPTION_TOKEN_RE})(?:\s*\(?([a-z](?:\s*[-–,]\s*[a-z])*)\)?)?", full_text, re.IGNORECASE):
+    sch_pat = rf"\b(?:Schemes?|Схем[аы]?)\s+({CAPTION_TOKEN_RE})(?:\s*\(([a-z](?:\s*[-–,]\s*[a-z])*)\)|([a-z](?:[-–,][a-z])*))?\b"
+    for m in re.finditer(sch_pat, full_text, re.IGNORECASE):
         new_n = sch_map.get(m.group(1))
         if new_n:
-            panel = (m.group(2) or "").replace(" ", "")
+            panel = (m.group(2) or m.group(3) or "").replace(" ", "")
             mark_if_free(m.start(), m.end(), [_make_hyperlink_el(f"sch_{new_n}", f"{sch_pref} {new_n}{panel}", style_cfg, base_rPr=char_rPr[m.start()])])
 
     tbl_pref = style_cfg.get("tbl_ref_prefix", "Table")
@@ -1073,7 +1080,10 @@ def _process_run_segment(runs: list, entity_data: dict, cit_plan: dict, style_cf
             while j < n_len and char_sup[j] and not occupied[j]:
                 j += 1
             sub_s = full_text[i:j].strip()
-            if re.fullmatch(r"\(?\d+(?:\s*[-–—,]\s*\d+)*\)?", sub_s):
+            # Не трогаем надстрочные изотопы и заряды вида ¹H, ¹³C, ²⁺, ³⁻
+            next_ch = full_text[j] if j < n_len else ""
+            is_isotope_or_charge = bool(next_ch and next_ch.isupper()) or any(c in sub_s for c in "+-−")
+            if not is_isotope_or_charge and re.fullmatch(r"\(?\d+(?:\s*[-–—,]\s*\d+)*\)?", sub_s):
                 items = parse_citation_payload(sub_s.strip("()"))
                 if items:
                     cit_matches.append((i, j, items))
@@ -1145,7 +1155,6 @@ def _process_run_segment(runs: list, entity_data: dict, cit_plan: dict, style_cf
         cursor = e
     emit_plain_slice(cursor, len(full_text))
     return out
-
 
 def _insert_paragraph_before(paragraph, text: str = "", style: str | None = None):
     new_p = OxmlElement("w:p")
