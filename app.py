@@ -200,10 +200,10 @@ def _auto_detect_role(text: str, style_name: str, has_eq: bool, in_refs: bool) -
     s = text.strip()
     st_low = (style_name or "").lower()
 
-    if re.fullmatch(r"(?:\d+\.\s*)?references", s, re.IGNORECASE):
+    if re.fullmatch(r"(?:\d+\.\s*)?(?:references|bibliography|literature|works\s+cited)\s*[:.]?", s, re.IGNORECASE):
         return "References heading"
     if in_refs:
-        return "References"
+        return "References" if s else "Ignore"
 
     if has_eq and (not s or re.fullmatch(r"[\(\[]\s*[A-Za-z0-9]+\s*[\)\]]\.?", s)):
         return "Equation"
@@ -263,15 +263,26 @@ def detect_existing_references(blocks: list[dict]) -> dict[int, dict]:
         raw = b["raw_text"].strip()
         if not raw:
             continue
-        m = re.match(r"^(?:\[(\d+)\]|(\d+)[\.\)]?)\s+(.*)$", raw)
+        m = re.match(r"^(?:\[(\d+)\]|(\d+)[\.\)])\s+(.*)$", raw)
         if m:
             num = int(m.group(1) or m.group(2))
             body = m.group(3).strip()
         else:
-            num = auto_n
-            body = raw
+            # Если в начале идёт номер с пробелом/табом, но не DOI (не 10.xxxx/...)
+            m_sp = re.match(r"^(\d+)\s+(?!10\.\d{4,9}/)(.*)$", raw)
+            if m_sp:
+                num = int(m_sp.group(1))
+                body = m_sp.group(2).strip()
+            else:
+                num = auto_n
+                body = raw
         doi = ref_formatter.extract_doi_from_text(body)
-        refs[num] = {"old_num": num, "raw": body, "doi": doi.lower() if doi else None, "doi_orig": doi}
+        refs[num] = {
+            "old_num": num,
+            "raw": body,
+            "doi": doi.lower() if doi else None,
+            "doi_orig": doi,
+        }
         auto_n = num + 1
     return refs
 
@@ -1297,6 +1308,7 @@ def process_and_export_docx(file_bytes: bytes, blocks: list[dict], style_cfg: di
                 new_p_el = OxmlElement("w:p")
                 rp._p.addnext(new_p_el)
                 rp = docx.text.paragraph.Paragraph(new_p_el, insert_anchor_p._parent)
+            _strip_paragraph_numbering(rp)
             ref_formatter.write_formatted_ref_to_paragraph(rp, num_prefix, res, ref_style_cfg)
             add_bookmark_to_paragraph(rp, f"ref_{r_item['new_num']}", bm_counter.next())
 
