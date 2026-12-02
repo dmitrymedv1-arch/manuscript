@@ -2,4 +2,3 @@ streamlit
 python-docx
 pandas
 crossrefapi
-libreoffice
