@@ -1,0 +1,10 @@
+streamlit
+pandas
+python-docx
+typst
+qrcode
+pillow
+pymupdf
+olefile
+rapid-latex-ocr
+requests
