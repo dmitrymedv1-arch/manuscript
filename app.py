@@ -116,6 +116,11 @@ _UNIT_BEFORE_SUP_RE = re.compile(
     r"(?:^|[\s(/·\-–—])(?:[nμµmc kMG]?[WVAFJSΩ]|eV|[kMG]?Hz|[nμµmc kM]?m|[nμµmk]?g|[nμµm]?L|mol|mmol|μmol|Pa|kPa|MPa|GPa|bar|atm|min|h|s|M|N)$"
 )
 _BACKFILL_BRACKET_RE = re.compile(r"\[([^\[\]]{6,})\]")
+_ONE_DOI_ATOM = r"(?:https?://(?:dx\.)?doi\.org/|doi:\s*)?10\.\d{4,9}/[^\s,;\]\)]+"
+_BARE_DOI_LIST_RE = re.compile(
+    rf"{_ONE_DOI_ATOM}(?:\s*(?:[,;]|\s+[-–—]\s+)\s*{_ONE_DOI_ATOM})*",
+    re.IGNORECASE,
+)
 
 
 # ==============================================================================
@@ -607,8 +612,13 @@ def compute_citation_plan(
         if kind == "tbl" and new_num not in scanned_table_bodies:
             scanned_table_bodies.add(new_num)
             for cell_line in table_bodies.get(new_num, []):
-                for it in extract_citations_from_marked_text(cell_line, allow_superscript=allow_sup):
+                cits = extract_citations_from_marked_text(cell_line, allow_superscript=allow_sup)
+                for it in cits:
                     register_item(it)
+                if not cits and "10." in cell_line:
+                    for m_b in _BARE_DOI_LIST_RE.finditer(cell_line):
+                        for it in parse_citation_payload(m_b.group(0)):
+                            register_item(it)
 
     fig_map = entity_data["maps"]["fig"]
     sch_map = entity_data["maps"]["sch"]
@@ -670,8 +680,13 @@ def compute_citation_plan(
 
     if blocks:
         for cell_line in blocks[0].get("orphan_table_lines", []):
-            for it in extract_citations_from_marked_text(cell_line, allow_superscript=allow_sup):
+            cits = extract_citations_from_marked_text(cell_line, allow_superscript=allow_sup)
+            for it in cits:
                 register_item(it)
+            if not cits and "10." in cell_line:
+                for m_b in _BARE_DOI_LIST_RE.finditer(cell_line):
+                    for it in parse_citation_payload(m_b.group(0)):
+                        register_item(it)
 
     ordered_refs = []
     used_old_nums = set()
@@ -1235,7 +1250,7 @@ def _process_run_segment(runs: list, entity_data: dict, cit_plan: dict, style_cf
 
 
 def _backfill_unreplaced_dois_from_refs(doc, ordered_refs: list[dict], style_cfg: dict, skip_p_els: set):
-    """Обратная сверка по готовому списку References: заменяет оставшиеся [doi] в тексте и таблицах."""
+    """Обратная сверка по готовому списку References: заменяет оставшиеся [doi] в тексте и любые DOI в таблицах."""
     doi_to_num: dict[str, int] = {}
     for r_item in ordered_refs:
         d = (r_item.get("doi") or "").strip().lower()
@@ -1244,7 +1259,24 @@ def _backfill_unreplaced_dois_from_refs(doc, ordered_refs: list[dict], style_cfg
     if not doi_to_num:
         return
 
-    def _process_para_backfill(paragraph):
+    def _resolve_doi_list_str(raw_str: str) -> list[int]:
+        tokens = re.split(r"\s*[,;]\s*|\s+[-–—]\s+", raw_str.strip())
+        matched_nums = []
+        for tok in tokens:
+            tok = tok.strip()
+            if not tok:
+                continue
+            m_doi = DOI_IN_PAYLOAD_RE.fullmatch(tok)
+            if not m_doi:
+                return []
+            d_low = m_doi.group(1).rstrip(".").lower()
+            if d_low in doi_to_num:
+                matched_nums.append(doi_to_num[d_low])
+            else:
+                return []
+        return sorted(set(matched_nums))
+
+    def _process_para_backfill(paragraph, allow_bare_doi: bool = False):
         p_el = paragraph._p
         if p_el in skip_p_els:
             return
@@ -1298,30 +1330,35 @@ def _backfill_unreplaced_dois_from_refs(doc, ordered_refs: list[dict], style_cfg
 
             full_text = "".join(chars)
             replacements = []
+            occupied = [False] * len(full_text)
+
             if "10." in full_text:
+                # 1) DOI в квадратных скобках: [10.xxx], [https://doi.org/10.xxx]
                 for m in _BACKFILL_BRACKET_RE.finditer(full_text):
                     inner = m.group(1)
                     if "10." not in inner:
                         continue
-                    tokens = re.split(r"\s*[,;]\s*|\s+[-–—]\s+", inner.strip())
-                    matched_nums = []
-                    all_resolved = True
-                    for tok in tokens:
-                        tok = tok.strip()
-                        if not tok:
+                    nums = _resolve_doi_list_str(inner)
+                    if nums and not any(occupied[m.start():m.end()]):
+                        for k in range(m.start(), m.end()):
+                            occupied[k] = True
+                        replacements.append((m.start(), m.end(), nums))
+
+                # 2) «Голые» DOI без скобок (только в таблицах): 10.xxx, https://doi.org/10.xxx
+                if allow_bare_doi:
+                    for m in _BARE_DOI_LIST_RE.finditer(full_text):
+                        s_i, e_i = m.start(), m.end()
+                        while e_i > s_i and full_text[e_i - 1] == ".":
+                            e_i -= 1
+                        if s_i >= e_i or any(occupied[s_i:e_i]):
                             continue
-                        m_doi = DOI_IN_PAYLOAD_RE.fullmatch(tok)
-                        if not m_doi:
-                            all_resolved = False
-                            break
-                        d_low = m_doi.group(1).rstrip(".").lower()
-                        if d_low in doi_to_num:
-                            matched_nums.append(doi_to_num[d_low])
-                        else:
-                            all_resolved = False
-                            break
-                    if all_resolved and matched_nums:
-                        replacements.append((m.start(), m.end(), sorted(set(matched_nums))))
+                        nums = _resolve_doi_list_str(full_text[s_i:e_i])
+                        if nums:
+                            for k in range(s_i, e_i):
+                                occupied[k] = True
+                            replacements.append((s_i, e_i, nums))
+
+                replacements.sort(key=lambda x: x[0])
 
             if not replacements:
                 new_children.extend(runs)
@@ -1357,10 +1394,10 @@ def _backfill_unreplaced_dois_from_refs(doc, ordered_refs: list[dict], style_cfg
             p_el.append(ch)
 
     for p in doc.paragraphs:
-        _process_para_backfill(p)
+        _process_para_backfill(p, allow_bare_doi=False)
     for tc in doc.element.body.iter(qn("w:tc")):
         for p_el in tc.findall(qn("w:p")):
-            _process_para_backfill(docx.text.paragraph.Paragraph(p_el, doc))
+            _process_para_backfill(docx.text.paragraph.Paragraph(p_el, doc), allow_bare_doi=True)
 
 
 def _insert_paragraph_before(paragraph, text: str = "", style: str | None = None):
