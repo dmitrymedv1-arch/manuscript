@@ -6,6 +6,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+from pathlib import Path
 
 import docx
 from docx.oxml import OxmlElement
@@ -1982,7 +1983,9 @@ def render_tab_export():
 
 def main():
     init_session_state()
-    st.title("SciDocx Normalizer — подготовка рукописей (.docx → .docx)")
+    logo_path = Path(__file__).resolve().parent / "logo.png"
+    if logo_path.exists():
+        st.image(str(logo_path), width=520)
     tabs = st.tabs([
         "1. Стиль журнала (JSON)",
         "2. Загрузка и разметка (.doc/.docx)",
