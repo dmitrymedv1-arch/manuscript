@@ -39,47 +39,39 @@ BLOCK_ROLES = [
 DEFAULT_JOURNAL_STYLE = {
     "preset_name": "Default Journal",
     "link_color": "#000000",
-    "link_bold": False,
     "obj_link_bold": True,
+    "link_bold": False,
     "link_underline": False,
-    # Заголовки и оглавление
     "number_headings": True,
-    "toc_mode": "Нет",  # "Нет", "Contents", "0. Contents"
+    "toc_mode": "Нет",
     "sec_ref_prefix": "Section",
     "sec_ref_plural": "Sections",
-    # Рисунки
     "fig_cap_prefix": "Figure",
     "fig_cap_sep": ". ",
     "fig_cap_bold_prefix": True,
     "fig_ref_prefix": "Fig.",
     "fig_ref_plural": "Figs.",
-    # Схемы
     "sch_cap_prefix": "Scheme",
     "sch_cap_sep": ". ",
     "sch_cap_bold_prefix": True,
     "sch_ref_prefix": "Scheme",
     "sch_ref_plural": "Schemes",
-    # Таблицы
     "tbl_cap_prefix": "Table",
     "tbl_cap_sep": ". ",
     "tbl_cap_bold_prefix": True,
     "tbl_ref_prefix": "Table",
     "tbl_ref_plural": "Tables",
-    # Уравнения (без таблиц, через табуляции)
-    "eq_align": "center",  # "center" | "indent"
+    "eq_align": "center",
     "eq_indent_cm": 1.25,
-    "eq_num_format": "({n})",  # "({n})" | "[{n}]"
+    "eq_num_format": "({n})",
     "eq_ref_prefix": "Eq.",
     "eq_ref_plural": "Eqs.",
-    # Цитирования
-    "cit_input_mode": "brackets",  # "brackets" | "superscript"
-    "cit_style": "brackets",  # "brackets" | "sup" | "sup_parens"
-    "cit_comma_space": True,  # [1, 2, 5] vs [1,2,5]
-    "cit_punct_pos": "before",  # "before" (...xxx [1].) | "after" (...xxx.^[1])
-    # Список литературы
-    "ref_num_format": "[{n}]\t",  # "{n}.\t" | "{n}\t" | "{n})\t" | "[{n}]\t"
+    "cit_input_mode": "brackets",
+    "cit_style": "brackets",
+    "cit_comma_space": True,
+    "cit_punct_pos": "before",
+    "ref_num_format": "[{n}]\t",
     "ref_style": copy.deepcopy(ref_formatter.DEFAULT_REF_STYLE_CONFIG),
-    # Юникод
     "convert_unicode_scripts": True,
 }
 
@@ -112,9 +104,22 @@ UNICODE_SCRIPT_SPLIT_RE = re.compile(rf"([{_SUB_CHARS}]+|[{_SUP_CHARS}]+)")
 MATH_NS = "{http://schemas.openxmlformats.org/officeDocument/2006/math}"
 CAPTION_TOKEN_RE = r"(?:S?\d+[a-z]?|[A-Z]\d*)"
 
+DOI_IN_PAYLOAD_RE = re.compile(r"(?:https?://(?:dx\.)?doi\.org/|doi:\s*)?(10\.\d{4,9}/[^\s,;\]\)]+)", re.IGNORECASE)
+_ONE_CIT_ATOM = r"(?:(?:https?://(?:dx\.)?doi\.org/|doi:\s*)?10\.\d{4,9}/[^\s,;\]\)]+|\d+(?:\s*[-–—]\s*\d+)?)"
+BRACKET_CIT_RE = re.compile(
+    rf"(?<!Eq\.\s)(?<!Eqs\.\s)(?<!Equation\s)(?<!Equations\s)"
+    rf"\[\s*({_ONE_CIT_ATOM}(?:\s*(?:[,;]|\s+[-–—]\s+)\s*{_ONE_CIT_ATOM})*)\s*\]",
+    re.IGNORECASE,
+)
+SUP_CIT_RE = re.compile(r"@@SUP\[\(?(\d+(?:\s*[-–—,]\s*\d+)*)\)?\]@@(?![A-Z])")
+_UNIT_BEFORE_SUP_RE = re.compile(
+    r"(?:^|[\s(/·\-–—])(?:[nμµmc kMG]?[WVAFJSΩ]|eV|[kMG]?Hz|[nμµmc kM]?m|[nμµmk]?g|[nμµm]?L|mol|mmol|μmol|Pa|kPa|MPa|GPa|bar|atm|min|h|s|M|N)$"
+)
+_BACKFILL_BRACKET_RE = re.compile(r"\[([^\[\]]{6,})\]")
+
 
 # ==============================================================================
-# 1. ИНИЦИАЛИЗАЦИЯ СОСТОЯНИЯ И ПРЕСЕТЫ
+# 1. СОСТОЯНИЕ И КОНВЕРТАЦИЯ .DOC
 # ==============================================================================
 
 def init_session_state():
@@ -160,7 +165,6 @@ def convert_doc_to_docx(file_bytes: bytes, orig_name: str) -> bytes:
 # ==============================================================================
 
 def _extract_paragraph_text_with_sup_markers(paragraph) -> str:
-    """Читает текст абзаца (включая мягкие переносы w:br и теги w:sdt), помечая надстрочные цитаты как @@SUP[...]@@."""
     parts = []
 
     def _walk(el):
@@ -185,9 +189,7 @@ def _extract_paragraph_text_with_sup_markers(paragraph) -> str:
                 _walk(child)
 
     _walk(paragraph._p)
-    res = "".join(parts)
-    res = res.replace("]@@@@SUP[", "")
-    return res
+    return "".join(parts).replace("]@@@@SUP[", "")
 
 
 def _has_equation_xml(paragraph) -> bool:
@@ -205,6 +207,10 @@ def _has_equation_xml(paragraph) -> bool:
 def _auto_detect_role(text: str, style_name: str, has_eq: bool, in_refs: bool) -> str:
     s = text.strip()
     st_low = (style_name or "").lower()
+
+    # Abstract всегда игнорируется, даже если ему назначен стиль заголовка
+    if re.fullmatch(r"(?:\d+(?:\.\d+)*\.?\s*)?abstract\s*[:.]?", s, re.IGNORECASE):
+        return "Ignore"
 
     if re.fullmatch(r"(?:\d+\.\s*)?(?:references|bibliography|literature|works\s+cited)\s*[:.]?", s, re.IGNORECASE):
         return "References heading"
@@ -238,7 +244,6 @@ def parse_docx_structure(file_bytes: bytes) -> list[dict]:
     blocks = []
     in_refs = False
 
-    # Собираем порядок абзацев и таблиц в теле документа
     body_items = []
     p_counter = 0
     t_counter = 0
@@ -254,14 +259,11 @@ def parse_docx_structure(file_bytes: bytes) -> list[dict]:
     for kind, t_idx, tbl in body_items:
         if kind != "tbl":
             continue
-        seen_tcs = set()
         t_lines = []
-        for row in tbl.rows:
-            for cell in row.cells:
-                if id(cell._tc) in seen_tcs:
-                    continue
-                seen_tcs.add(id(cell._tc))
-                for cp in cell.paragraphs:
+        for tr in tbl._tbl.findall(qn("w:tr")):
+            for tc in tr.findall(qn("w:tc")):
+                for p_el in tc.findall(qn("w:p")):
+                    cp = docx.text.paragraph.Paragraph(p_el, tbl)
                     m_txt = _extract_paragraph_text_with_sup_markers(cp).strip()
                     if m_txt:
                         t_lines.append(m_txt)
@@ -299,16 +301,21 @@ def parse_docx_structure(file_bytes: bytes) -> list[dict]:
                 if idx in unassigned_tables:
                     unassigned_tables.remove(idx)
 
-    # Если таблица шла до своей подписи — привязываем оставшиеся по порядку
     tbl_cap_blocks = [b for b in blocks if b["role"] == "Table caption" and not b["table_marked_lines"]]
-    for blk, t_idx in zip(tbl_cap_blocks, unassigned_tables):
+    for blk, t_idx in zip(tbl_cap_blocks, list(unassigned_tables)):
         blk["table_marked_lines"] = table_cell_texts.get(t_idx, [])
+        unassigned_tables.remove(t_idx)
+
+    if unassigned_tables and blocks:
+        orphan_lines = []
+        for t_idx in unassigned_tables:
+            orphan_lines.extend(table_cell_texts.get(t_idx, []))
+        blocks[0]["orphan_table_lines"] = orphan_lines
 
     return blocks
 
 
 def detect_existing_references(blocks: list[dict]) -> dict[int, dict]:
-    """Извлекает существующие ссылки из раздела References -> {old_num: {raw, doi}}."""
     refs: dict[int, dict] = {}
     auto_n = 1
     for b in blocks:
@@ -322,7 +329,6 @@ def detect_existing_references(blocks: list[dict]) -> dict[int, dict]:
             num = int(m.group(1) or m.group(2))
             body = m.group(3).strip()
         else:
-            # Если в начале идёт номер с пробелом/табом, но не DOI (не 10.xxxx/...)
             m_sp = re.match(r"^(\d+)\s+(?!10\.\d{4,9}/)(.*)$", raw)
             if m_sp:
                 num = int(m_sp.group(1))
@@ -342,7 +348,7 @@ def detect_existing_references(blocks: list[dict]) -> dict[int, dict]:
 
 
 # ==============================================================================
-# 3. ПЕРЕНУМЕРАЦИЯ ОБЪЕКТОВ (FIGURES, SCHEMES, TABLES, EQUATIONS, SECTIONS)
+# 3. ПЕРЕНУМЕРАЦИЯ ОБЪЕКТОВ И ЗАГОЛОВКОВ
 # ==============================================================================
 
 def _extract_caption_token(text: str, role: str) -> str:
@@ -361,7 +367,6 @@ def _extract_caption_token(text: str, role: str) -> str:
 
 
 def build_all_entity_maps(blocks: list[dict]) -> dict:
-    """Строит карты перенумерации old_token -> new_int для fig, sch, tbl, eq, sec."""
     maps = {"fig": {}, "sch": {}, "tbl": {}, "eq": {}, "sec": {}}
     order_lists = {"fig": [], "sch": [], "tbl": [], "eq": [], "sec": []}
     p_idx_to_new = {"fig": {}, "sch": {}, "tbl": {}, "eq": {}, "sec": {}}
@@ -413,20 +418,22 @@ def build_all_entity_maps(blocks: list[dict]) -> dict:
                 maps["sec"][old_sec] = new_sec
             maps["sec"][new_sec] = new_sec
             p_idx_to_new["sec"][b["p_idx"]] = new_sec
-            order_lists["sec"].append({"p_idx": b["p_idx"], "old": old_sec or new_sec, "new": new_sec, "text": b["raw_text"], "role": role})
+            order_lists["sec"].append({
+                "p_idx": b["p_idx"],
+                "old": old_sec,
+                "new": new_sec,
+                "text": b["raw_text"],
+                "role": role,
+            })
 
     return {"maps": maps, "lists": order_lists, "p_idx_to_new": p_idx_to_new}
 
 
 # ==============================================================================
-# 4. ЦИТИРОВАНИЕ, ПАНЕЛИ И ПЕРЕНУМЕРАЦИЯ REFERENCES
+# 4. ЦИТИРОВАНИЕ, ПАНЕЛИ И ПЛАН REFERENCES
 # ==============================================================================
 
 def parse_caption_panels(caption_text: str) -> dict[str, str]:
-    """
-    Разбивает подпись на общую часть ('_all') и фрагменты панелей ('a', 'b', 'c'...).
-    Поддерживает форматы '(a) ... (b)' и 'a) ... b)'.
-    """
     panels: dict[str, str] = {"_all": caption_text}
     matches = list(re.finditer(r"(?:(?<=^)|(?<=[\s:;.,–—]))\(?([a-z])\)(?=\s)", caption_text))
     if not matches:
@@ -440,17 +447,8 @@ def parse_caption_panels(caption_text: str) -> dict[str, str]:
     return panels
 
 
-DOI_IN_PAYLOAD_RE = re.compile(r"(?:https?://(?:dx\.)?doi\.org/|doi:\s*)?(10\.\d{4,9}/[^\s,;\]\)]+)", re.IGNORECASE)
-
-
 def parse_citation_payload(payload: str) -> list[dict]:
-    """
-    Разбирает содержимое скобок [...] или надстрочной ссылки:
-    - одиночные и диапазоны чисел: '1', '1-3', '1, 4, 6–8'
-    - одиночные и перечисленные DOI: '10.1016/a', '10.1016/a, 10.1016/b', '10.1016/a - 10.1016/b'
-    """
     items = []
-    # Разделяем по запятой, точке с запятой или по ' - ' / ' – ' / ' — ' (с пробелами, чтобы не рвать дефисы внутри DOI)
     tokens = re.split(r"\s*[,;]\s*|\s+[-–—]\s+", payload.strip())
     for tok in tokens:
         tok = tok.strip()
@@ -461,7 +459,6 @@ def parse_citation_payload(payload: str) -> list[dict]:
             clean_doi = m_doi.group(1).rstrip(".")
             items.append({"type": "doi", "value": clean_doi.lower(), "orig": clean_doi})
             continue
-        # Проверяем число или числовой диапазон (1-5, 1–5)
         m_rng = re.fullmatch(r"(\d+)\s*[-–—]\s*(\d+)", tok)
         if m_rng:
             a, b = int(m_rng.group(1)), int(m_rng.group(2))
@@ -477,69 +474,27 @@ def parse_citation_payload(payload: str) -> list[dict]:
             else:
                 return []
         else:
-            # Если в скобках встретился посторонний текст (например [n], [a-z], [see text]), это не цитирование
             return []
     return items
 
 
-_ONE_CIT_ATOM = r"(?:(?:https?://(?:dx\.)?doi\.org/|doi:\s*)?10\.\d{4,9}/[^\s,;\]\)]+|\d+(?:\s*[-–—]\s*\d+)?)"
-BRACKET_CIT_RE = re.compile(
-    rf"\[\s*({_ONE_CIT_ATOM}(?:\s*(?:[,;]|\s+[-–—]\s+)\s*{_ONE_CIT_ATOM})*)\s*\]",
-    re.IGNORECASE,
-)
-
-SUP_CIT_RE = re.compile(r"@@SUP\[\(?(\d+(?:\s*[-–—,]\s*\d+)*)\)?\]@@(?![A-Z])")
-
-
-_UNIT_BEFORE_SUP_RE = re.compile(
-    r"(?:^|[\s(/·\-–—])(?:[nμµmc kMG]?[WVAFJSΩ]|eV|[kMG]?Hz|[nμµmc kM]?m|[nμµmk]?g|[nμµm]?L|mol|mmol|μmol|Pa|kPa|MPa|GPa|bar|atm|min|h|s|M|N)$"
-)
-
-
 def _is_scientific_superscript(sup_text: str, left_context: str, right_context: str) -> bool:
-    """
-    Возвращает True, если надстрочный фрагмент является степенью, зарядом, изотопом или градусом,
-    а не библиографической ссылкой.
-    """
     s = sup_text.strip()
-    if not s:
+    if not s or s == "0" or any(ch in s for ch in "+-−/"):
         return True
-
-    # 1. Знаки заряда/степени/дроби (+, -, −, /) или одиночный ноль (градус)
-    if any(ch in s for ch in "+-−/"):
-        return True
-    if s == "0":
-        return True
-
-    # Должен соответствовать формату номеров ссылок: 1, 1–5, (1, 2)
     if not re.fullmatch(r"\(?\d+(?:\s*[-–—,]\s*\d+)*\)?", s):
         return True
-
-    # 2. Непосредственно слева стоит цифра (например, 10^4, 2^8)
     if left_context and left_context[-1].isdigit():
         return True
-
-    # 3. Непосредственно слева стоит единица измерения (cm^2, s^-1, M^-1, m^3) или слэш (g/cm^3)
     if left_context and not left_context[-1].isspace():
-        if left_context[-1] == "/":
+        if left_context[-1] == "/" or _UNIT_BEFORE_SUP_RE.search(left_context):
             return True
-        if _UNIT_BEFORE_SUP_RE.search(left_context):
-            return True
-
-    # 4. Непосредственно справа стоит заглавная буква элемента (изотопы ¹H, ¹³C, ³¹P) или знак заряда
-    if right_context:
-        first_r = right_context[0]
-        if first_r.isupper() or first_r in "+-−":
-            return True
-
+    if right_context and (right_context[0].isupper() or right_context[0] in "+-−"):
+        return True
     return False
 
 
 def extract_citations_from_marked_text(marked_text: str, allow_superscript: bool = False) -> list[dict]:
-    """
-    Извлекает все цитирования из размеченного текста в порядке появления.
-    Если allow_superscript=False, надстрочные индексы игнорируются полностью.
-    """
     found = []
     for m in BRACKET_CIT_RE.finditer(marked_text):
         items = parse_citation_payload(m.group(1))
@@ -549,9 +504,7 @@ def extract_citations_from_marked_text(marked_text: str, allow_superscript: bool
     if allow_superscript:
         for m in SUP_CIT_RE.finditer(marked_text):
             raw_inner = m.group(1)
-            left_ctx = marked_text[: m.start()]
-            right_ctx = marked_text[m.end() :]
-            if _is_scientific_superscript(raw_inner, left_ctx, right_ctx):
+            if _is_scientific_superscript(raw_inner, marked_text[: m.start()], marked_text[m.end() :]):
                 continue
             items = parse_citation_payload(raw_inner)
             if items:
@@ -583,7 +536,6 @@ def compute_citation_plan(
     entity_data: dict,
     style_cfg: dict | None = None,
 ) -> dict:
-    """Проходит по тексту в порядке чтения с учётом панелей (Fig. 1a / 1b), ячеек таблиц и дедупликации по DOI."""
     allow_sup = (style_cfg or {}).get("cit_input_mode", "brackets") == "superscript"
 
     doi_to_old_num: dict[str, int] = {}
@@ -634,24 +586,23 @@ def compute_citation_plan(
     scanned_table_bodies: set[int] = set()
 
     def scan_caption_for_mention(kind: str, new_num: int, panel_letters: list[str]):
-        if new_num not in cap_panels[kind]:
-            return
-        pdict = cap_panels[kind][new_num]
-        if not panel_letters:
-            if (kind, new_num, "_all") not in scanned_panels:
-                scanned_panels.add((kind, new_num, "_all"))
-                for it in extract_citations_from_marked_text(pdict["_all"], allow_superscript=allow_sup):
-                    register_item(it)
-        else:
-            if "_pre" in pdict and (kind, new_num, "_pre") not in scanned_panels:
-                scanned_panels.add((kind, new_num, "_pre"))
-                for it in extract_citations_from_marked_text(pdict["_pre"], allow_superscript=allow_sup):
-                    register_item(it)
-            for ltr in panel_letters:
-                if ltr in pdict and (kind, new_num, ltr) not in scanned_panels:
-                    scanned_panels.add((kind, new_num, ltr))
-                    for it in extract_citations_from_marked_text(pdict[ltr], allow_superscript=allow_sup):
+        if new_num in cap_panels[kind]:
+            pdict = cap_panels[kind][new_num]
+            if not panel_letters:
+                if (kind, new_num, "_all") not in scanned_panels:
+                    scanned_panels.add((kind, new_num, "_all"))
+                    for it in extract_citations_from_marked_text(pdict["_all"], allow_superscript=allow_sup):
                         register_item(it)
+            else:
+                if "_pre" in pdict and (kind, new_num, "_pre") not in scanned_panels:
+                    scanned_panels.add((kind, new_num, "_pre"))
+                    for it in extract_citations_from_marked_text(pdict["_pre"], allow_superscript=allow_sup):
+                        register_item(it)
+                for ltr in panel_letters:
+                    if ltr in pdict and (kind, new_num, ltr) not in scanned_panels:
+                        scanned_panels.add((kind, new_num, ltr))
+                        for it in extract_citations_from_marked_text(pdict[ltr], allow_superscript=allow_sup):
+                            register_item(it)
 
         if kind == "tbl" and new_num not in scanned_table_bodies:
             scanned_table_bodies.add(new_num)
@@ -717,6 +668,11 @@ def compute_citation_plan(
         for new_n in sorted(cap_panels[kind].keys()):
             scan_caption_for_mention(kind, new_n, [])
 
+    if blocks:
+        for cell_line in blocks[0].get("orphan_table_lines", []):
+            for it in extract_citations_from_marked_text(cell_line, allow_superscript=allow_sup):
+                register_item(it)
+
     ordered_refs = []
     used_old_nums = set()
     for new_idx, (k_type, k_val) in enumerate(ordered_keys, start=1):
@@ -746,7 +702,7 @@ def compute_citation_plan(
         "dedup_events": dedup_events,
         "unused_old": unused_old,
     }
-    
+
 
 def compress_nums_to_ranges(nums: list[int]) -> list[tuple[int, int]]:
     if not nums:
@@ -780,7 +736,7 @@ def resolve_citation_items_to_new_nums(items: list[dict], cit_plan: dict) -> lis
 
 
 # ==============================================================================
-# 5. XML-МОДИФИКАЦИЯ DOCX (ЗАКЛАДКИ, ГИПЕРССЫЛКИ, ЮНИКОД, УРАВНЕНИЯ)
+# 5. XML-МОДИФИКАЦИЯ DOCX
 # ==============================================================================
 
 class BookmarkCounter:
@@ -850,15 +806,17 @@ def _make_run_el(text: str, base_rPr=None, color_hex: str | None = None, bold: b
     return r
 
 
-def _make_hyperlink_el(anchor: str, text: str, style_cfg: dict, base_rPr=None, vert_align: str | None = None):
+def _make_hyperlink_el(anchor: str, text: str, style_cfg: dict, base_rPr=None,
+                       vert_align: str | None = None, is_citation: bool = False):
     hl = OxmlElement("w:hyperlink")
     hl.set(qn("w:anchor"), anchor)
     hl.set(qn("w:history"), "1")
+    bold_flag = bool(style_cfg.get("link_bold", False)) if is_citation else bool(style_cfg.get("obj_link_bold", False))
     r = _make_run_el(
         text,
         base_rPr=base_rPr,
         color_hex=style_cfg.get("link_color", "#000000"),
-        bold=bool(style_cfg.get("link_bold", False)) if style_cfg.get("link_bold") else None,
+        bold=bold_flag,
         underline=bool(style_cfg.get("link_underline", False)),
         vert_align=vert_align,
     )
@@ -867,10 +825,9 @@ def _make_hyperlink_el(anchor: str, text: str, style_cfg: dict, base_rPr=None, v
 
 
 def convert_unicode_scripts_in_paragraph(paragraph):
-    """Заменяет Unicode-индексы (₀₁₂ / ⁰¹²) в runs абзаца на нативный Word subscript/superscript."""
     p_el = paragraph._p
     for r in list(p_el.findall(qn("w:r"))):
-        if any(r.find(qn(tag)) is not None for tag in ("w:drawing", "w:object", "w:pict", "w:fldChar", "w:footnoteReference")):
+        if any(r.find(qn(tag)) is not None for tag in ("w:drawing", "w:object", "w:pict", "w:fldChar", "w:footnoteReference", "w:br", "w:tab")):
             continue
         t_els = r.findall(qn("w:t"))
         if not t_els:
@@ -919,15 +876,15 @@ def _build_citation_elements(nums: list[int], style_cfg: dict, base_rPr=None) ->
         if g_idx > 0:
             els.append(_make_run_el(sep, base_rPr=base_rPr, vert_align=va))
         if b - a >= 2:
-            els.append(_make_hyperlink_el(f"ref_{a}", str(a), style_cfg, base_rPr=base_rPr, vert_align=va))
+            els.append(_make_hyperlink_el(f"ref_{a}", str(a), style_cfg, base_rPr=base_rPr, vert_align=va, is_citation=True))
             els.append(_make_run_el("–", base_rPr=base_rPr, vert_align=va))
-            els.append(_make_hyperlink_el(f"ref_{b}", str(b), style_cfg, base_rPr=base_rPr, vert_align=va))
+            els.append(_make_hyperlink_el(f"ref_{b}", str(b), style_cfg, base_rPr=base_rPr, vert_align=va, is_citation=True))
         elif b == a + 1:
-            els.append(_make_hyperlink_el(f"ref_{a}", str(a), style_cfg, base_rPr=base_rPr, vert_align=va))
+            els.append(_make_hyperlink_el(f"ref_{a}", str(a), style_cfg, base_rPr=base_rPr, vert_align=va, is_citation=True))
             els.append(_make_run_el(sep, base_rPr=base_rPr, vert_align=va))
-            els.append(_make_hyperlink_el(f"ref_{b}", str(b), style_cfg, base_rPr=base_rPr, vert_align=va))
+            els.append(_make_hyperlink_el(f"ref_{b}", str(b), style_cfg, base_rPr=base_rPr, vert_align=va, is_citation=True))
         else:
-            els.append(_make_hyperlink_el(f"ref_{a}", str(a), style_cfg, base_rPr=base_rPr, vert_align=va))
+            els.append(_make_hyperlink_el(f"ref_{a}", str(a), style_cfg, base_rPr=base_rPr, vert_align=va, is_citation=True))
 
     if cit_style == "brackets":
         els.append(_make_run_el("]", base_rPr=base_rPr))
@@ -946,7 +903,6 @@ def _get_text_width_twips(doc) -> int:
 
 
 def format_equation_paragraph(paragraph, eq_num: int, style_cfg: dict, text_w_twips: int, bm_counter: BookmarkCounter):
-    """Форматирует абзац уравнения через табуляции (без таблиц) и ставит закладку eq_{n}."""
     p_el = paragraph._p
     pPr = p_el.find(qn("w:pPr"))
     if pPr is None:
@@ -1042,16 +998,14 @@ def format_caption_paragraph(paragraph, kind: str, new_num: int, style_cfg: dict
     add_bookmark_to_paragraph(paragraph, f"{kind}_{new_num}", bm_counter.next())
 
 
-def _flatten_paragraph_children(p_el) -> list:
-    """Извлекает дочерние элементы абзаца, разворачивая теги w:sdt и любые w:hyperlink (включая авто-URL для DOI)."""
+def _flatten_paragraph_children(p_el, unwrap_all_hyperlinks: bool = False) -> list:
     flat = []
     for ch in list(p_el):
         if ch.tag == qn("w:sdt"):
             sdt_content = ch.find(qn("w:sdtContent"))
             if sdt_content is not None:
-                flat.extend(_flatten_paragraph_children(sdt_content))
-        elif ch.tag == qn("w:hyperlink"):
-            # Разворачиваем как внутренние закладки (w:anchor), так и авто-ссылки Word (r:id) на DOI
+                flat.extend(_flatten_paragraph_children(sdt_content, unwrap_all_hyperlinks=unwrap_all_hyperlinks))
+        elif ch.tag == qn("w:hyperlink") and (unwrap_all_hyperlinks or ch.get(qn("w:anchor"))):
             for sub in list(ch):
                 if sub.tag == qn("w:r"):
                     flat.append(sub)
@@ -1060,44 +1014,51 @@ def _flatten_paragraph_children(p_el) -> list:
     return flat
 
 
+def _is_plain_text_run(el) -> bool:
+    if el.tag != qn("w:r"):
+        return False
+    if any(el.find(qn(t)) is not None for t in ("w:drawing", "w:object", "w:pict", "w:fldChar", "w:footnoteReference", "w:endnoteReference", "w:tab")):
+        return False
+    return bool(el.findall(qn("w:t")) or el.findall(qn("w:br")))
+
+
 def rewrite_paragraph_crossrefs_and_citations(paragraph, entity_data: dict, cit_plan: dict, style_cfg: dict):
     p_el = paragraph._p
     orig_children = list(p_el)
-    children = _flatten_paragraph_children(p_el)
+    children = _flatten_paragraph_children(p_el, unwrap_all_hyperlinks=False)
     segments = []
     curr_runs = []
 
-    def is_plain_text_run(el) -> bool:
-        if el.tag != qn("w:r"):
-            return False
-        if any(el.find(qn(t)) is not None for t in ("w:drawing", "w:object", "w:pict", "w:fldChar", "w:footnoteReference", "w:endnoteReference", "w:tab")):
-            return False
-        return bool(el.findall(qn("w:t")) or el.findall(qn("w:br")))
-
     for ch in children:
-        if ch.tag == qn("w:pPr"):
+        if ch.tag == qn("w:pPr") or ch.tag in (qn("w:bookmarkStart"), qn("w:bookmarkEnd")):
             if curr_runs:
                 segments.append(("runs", curr_runs))
                 curr_runs = []
             segments.append(("opaque", ch))
-        elif ch.tag in (qn("w:bookmarkStart"), qn("w:bookmarkEnd")):
-            # Сохраняем закладку, не разрывая цепочку текстовых runs
-            if not curr_runs:
-                segments.append(("opaque", ch))
-        elif is_plain_text_run(ch):
+        elif _is_plain_text_run(ch):
             curr_runs.append(ch)
         else:
             if curr_runs:
                 segments.append(("runs", curr_runs))
                 curr_runs = []
             segments.append(("opaque", ch))
+    if curr_runs:
+        segments.append(("runs", curr_runs))
 
     new_children = []
+    any_changed = False
     for seg_type, payload in segments:
         if seg_type == "opaque":
             new_children.append(payload)
         else:
-            new_children.extend(_process_run_segment(payload, entity_data, cit_plan, style_cfg))
+            processed, changed = _process_run_segment(payload, entity_data, cit_plan, style_cfg)
+            if changed:
+                any_changed = True
+            new_children.extend(processed)
+
+    # Не трогаем XML абзаца, если не было ни одной замены
+    if not any_changed:
+        return
 
     for ch in orig_children:
         p_el.remove(ch)
@@ -1105,7 +1066,7 @@ def rewrite_paragraph_crossrefs_and_citations(paragraph, entity_data: dict, cit_
         p_el.append(ch)
 
 
-def _process_run_segment(runs: list, entity_data: dict, cit_plan: dict, style_cfg: dict) -> list:
+def _process_run_segment(runs: list, entity_data: dict, cit_plan: dict, style_cfg: dict) -> tuple[list, bool]:
     chars, char_rPr, char_sup = [], [], []
     for r in runs:
         rPr = r.find(qn("w:rPr"))
@@ -1127,7 +1088,7 @@ def _process_run_segment(runs: list, entity_data: dict, cit_plan: dict, style_cf
 
     full_text = "".join(chars)
     if not full_text.strip():
-        return runs
+        return runs, False
 
     replacements: list[tuple[int, int, list]] = []
     occupied = [False] * len(full_text)
@@ -1185,14 +1146,12 @@ def _process_run_segment(runs: list, entity_data: dict, cit_plan: dict, style_cf
     cit_style = style_cfg.get("cit_style", "brackets")
     cit_matches = []
 
-    # 6a. Квадратные скобки / DOI (активно всегда)
     for m in BRACKET_CIT_RE.finditer(full_text):
         if not any(occupied[m.start():m.end()]):
             items = parse_citation_payload(m.group(1))
             if items:
                 cit_matches.append((m.start(), m.end(), items))
 
-    # 6b. Нативные надстрочные цитаты (только если в настройках выбран входной режим "superscript")
     if allow_sup:
         i, n_len = 0, len(full_text)
         while i < n_len:
@@ -1251,7 +1210,7 @@ def _process_run_segment(runs: list, entity_data: dict, cit_plan: dict, style_cf
                 mark_if_free(s, e, out_els)
 
     if not replacements:
-        return runs
+        return runs, False
 
     replacements.sort(key=lambda x: x[0])
     out = []
@@ -1272,7 +1231,137 @@ def _process_run_segment(runs: list, entity_data: dict, cit_plan: dict, style_cf
         out.extend(els)
         cursor = e
     emit_plain_slice(cursor, len(full_text))
-    return out
+    return out, True
+
+
+def _backfill_unreplaced_dois_from_refs(doc, ordered_refs: list[dict], style_cfg: dict, skip_p_els: set):
+    """Обратная сверка по готовому списку References: заменяет оставшиеся [doi] в тексте и таблицах."""
+    doi_to_num: dict[str, int] = {}
+    for r_item in ordered_refs:
+        d = (r_item.get("doi") or "").strip().lower()
+        if d:
+            doi_to_num[d] = int(r_item["new_num"])
+    if not doi_to_num:
+        return
+
+    def _process_para_backfill(paragraph):
+        p_el = paragraph._p
+        if p_el in skip_p_els:
+            return
+        if "10." not in _extract_paragraph_text_with_sup_markers(paragraph):
+            return
+
+        orig_children = list(p_el)
+        children = _flatten_paragraph_children(p_el, unwrap_all_hyperlinks=True)
+
+        segments = []
+        curr_runs = []
+        pending_bms = []
+
+        for ch in children:
+            if ch.tag in (qn("w:bookmarkStart"), qn("w:bookmarkEnd")):
+                if curr_runs:
+                    pending_bms.append(ch)
+                else:
+                    segments.append(("opaque", ch))
+            elif _is_plain_text_run(ch):
+                curr_runs.append(ch)
+            else:
+                if curr_runs:
+                    segments.append(("runs", (curr_runs, pending_bms)))
+                    curr_runs, pending_bms = [], []
+                segments.append(("opaque", ch))
+        if curr_runs:
+            segments.append(("runs", (curr_runs, pending_bms)))
+
+        new_children = []
+        any_changed = False
+
+        for seg_type, payload in segments:
+            if seg_type == "opaque":
+                new_children.append(payload)
+                continue
+
+            runs, bms = payload
+            chars, char_rPr = [], []
+            for r in runs:
+                rPr = r.find(qn("w:rPr"))
+                r_parts = []
+                for sub in r:
+                    if sub.tag == qn("w:t") and sub.text:
+                        r_parts.append(sub.text)
+                    elif sub.tag == qn("w:br"):
+                        r_parts.append(" ")
+                for c in "".join(r_parts):
+                    chars.append(c)
+                    char_rPr.append(rPr)
+
+            full_text = "".join(chars)
+            replacements = []
+            if "10." in full_text:
+                for m in _BACKFILL_BRACKET_RE.finditer(full_text):
+                    inner = m.group(1)
+                    if "10." not in inner:
+                        continue
+                    tokens = re.split(r"\s*[,;]\s*|\s+[-–—]\s+", inner.strip())
+                    matched_nums = []
+                    all_resolved = True
+                    for tok in tokens:
+                        tok = tok.strip()
+                        if not tok:
+                            continue
+                        m_doi = DOI_IN_PAYLOAD_RE.fullmatch(tok)
+                        if not m_doi:
+                            all_resolved = False
+                            break
+                        d_low = m_doi.group(1).rstrip(".").lower()
+                        if d_low in doi_to_num:
+                            matched_nums.append(doi_to_num[d_low])
+                        else:
+                            all_resolved = False
+                            break
+                    if all_resolved and matched_nums:
+                        replacements.append((m.start(), m.end(), sorted(set(matched_nums))))
+
+            if not replacements:
+                new_children.extend(runs)
+                new_children.extend(bms)
+                continue
+
+            any_changed = True
+            cursor = 0
+
+            def emit_slice(a: int, b: int):
+                idx = a
+                while idx < b:
+                    rPr = char_rPr[idx]
+                    nxt = idx + 1
+                    while nxt < b and char_rPr[nxt] is rPr:
+                        nxt += 1
+                    new_children.append(_make_run_el(full_text[idx:nxt], base_rPr=rPr))
+                    idx = nxt
+
+            for s, e, nums in replacements:
+                emit_slice(cursor, s)
+                new_children.extend(_build_citation_elements(nums, style_cfg, base_rPr=char_rPr[s]))
+                cursor = e
+            emit_slice(cursor, len(full_text))
+            new_children.extend(bms)
+
+        if not any_changed:
+            return
+
+        for ch in orig_children:
+            p_el.remove(ch)
+        for ch in new_children:
+            p_el.append(ch)
+
+    for p in doc.paragraphs:
+        _process_para_backfill(p)
+    for tc in doc.element.body.iter(qn("w:tc")):
+        for p_el in tc.findall(qn("w:p")):
+            _process_para_backfill(docx.text.paragraph.Paragraph(p_el, doc))
+
 
 def _insert_paragraph_before(paragraph, text: str = "", style: str | None = None):
     new_p = OxmlElement("w:p")
@@ -1287,8 +1376,8 @@ def _insert_paragraph_before(paragraph, text: str = "", style: str | None = None
         p_obj.add_run(text)
     return p_obj
 
+
 def _strip_paragraph_numbering(paragraph):
-    """Удаляет встроенную автонумерацию Word (w:numPr), чтобы номера заголовков не дублировались."""
     pPr = paragraph._p.find(qn("w:pPr"))
     if pPr is not None:
         for numPr in pPr.findall(qn("w:numPr")):
@@ -1297,10 +1386,6 @@ def _strip_paragraph_numbering(paragraph):
 
 def _append_toc_entry_line(paragraph, level: int, num_str: str, title_str: str, anchor: str,
                            style_cfg: dict, text_w_twips: int):
-    """
-    Формирует строку оглавления с отступом по уровню, курсивом для H2/H3,
-    табуляцией с точками до правого края и динамическим полем номера страницы PAGEREF.
-    """
     p_el = paragraph._p
     pPr = p_el.find(qn("w:pPr"))
     if pPr is None:
@@ -1311,14 +1396,12 @@ def _append_toc_entry_line(paragraph, level: int, num_str: str, title_str: str, 
         pPr.remove(old_tabs)
 
     tabs = OxmlElement("w:tabs")
-    # Табулятор для выравнивания текста после номера (как на образце: "3.1.   The basic...")
     num_tab_pos = int((level - 1) * 340 + 520)
     t_left = OxmlElement("w:tab")
     t_left.set(qn("w:val"), "left")
     t_left.set(qn("w:pos"), str(num_tab_pos))
     tabs.append(t_left)
 
-    # Правый табулятор с точками-заполнителями для номера страницы
     t_right = OxmlElement("w:tab")
     t_right.set(qn("w:val"), "right")
     t_right.set(qn("w:leader"), "dot")
@@ -1361,7 +1444,6 @@ def _append_toc_entry_line(paragraph, level: int, num_str: str, title_str: str, 
     hl.append(_make_toc_run(title_str))
     hl.append(_make_toc_run(is_tab=True))
 
-    # Нативное поле Word PAGEREF <anchor> \h для автоматического номера страницы
     r_begin = _make_toc_run()
     fld_begin = OxmlElement("w:fldChar")
     fld_begin.set(qn("w:fldCharType"), "begin")
@@ -1391,14 +1473,11 @@ def _append_toc_entry_line(paragraph, level: int, num_str: str, title_str: str, 
 
     p_el.append(hl)
 
+
 def _update_heading_keep_style(paragraph, level: int, new_sec: str, num_headings: bool) -> str:
-    """
-    Обновляет номер заголовка, полностью сохраняя исходный шрифт, размер, цвет и начертание runs.
-    Возвращает чистый текст названия заголовка (без номера) для оглавления.
-    """
+    """Обновляет номер заголовка, сохраняя исходный шрифт, размер и цвет runs."""
     _strip_paragraph_numbering(paragraph)
 
-    # Устанавливаем только уровень структуры для навигации Word, не меняя визуальный стиль абзаца
     p_el = paragraph._p
     pPr = p_el.find(qn("w:pPr"))
     if pPr is None:
@@ -1415,7 +1494,6 @@ def _update_heading_keep_style(paragraph, level: int, new_sec: str, num_headings
     cut_len = m_num.end() if m_num else len(full_txt) - len(full_txt.lstrip())
     clean_title = full_txt[cut_len:].strip()
 
-    # Срезаем старый номер в начале runs, сохраняя исходный rPr первого текстового run
     remaining = cut_len
     first_rPr = None
     for r in list(p_el.findall(qn("w:r"))):
@@ -1445,119 +1523,6 @@ def _update_heading_keep_style(paragraph, level: int, new_sec: str, num_headings
 
     return clean_title
 
-_BACKFILL_BRACKET_RE = re.compile(r"\[([^\[\]]{6,})\]")
-
-
-def _backfill_unreplaced_dois_from_refs(doc, ordered_refs: list[dict], style_cfg: dict):
-    """
-    Обратное сопоставление по уже собранному списку References:
-    находит в тексте, подписях и таблицах любые оставшиеся [doi] / [doi1; doi2] / [doi1 - doi2]
-    и заменяет их на кликабельные номера [new_num] -> #ref_{new_num}.
-    """
-    doi_to_num: dict[str, int] = {}
-    for r_item in ordered_refs:
-        d = (r_item.get("doi") or "").strip().lower()
-        if d:
-            doi_to_num[d] = int(r_item["new_num"])
-
-    if not doi_to_num:
-        return
-
-    def _process_para_backfill(paragraph):
-        p_el = paragraph._p
-        orig_children = list(p_el)
-        children = _flatten_paragraph_children(p_el)
-
-        # Собираем плоский список текстовых runs, чтобы склеить разорванные части [10.1016/...]
-        runs = [ch for ch in children if ch.tag == qn("w:r") and ch.findall(qn("w:t"))]
-        if not runs:
-            return
-
-        chars, char_rPr = [], []
-        for r in runs:
-            rPr = r.find(qn("w:rPr"))
-            txt = "".join(t.text or "" for t in r.findall(qn("w:t")))
-            for c in txt:
-                chars.append(c)
-                char_rPr.append(rPr)
-
-        full_text = "".join(chars)
-        if "10." not in full_text:
-            return
-
-        replacements = []
-        for m in _BACKFILL_BRACKET_RE.finditer(full_text):
-            inner = m.group(1)
-            if "10." not in inner:
-                continue
-            tokens = re.split(r"\s*[,;]\s*|\s+[-–—]\s+", inner.strip())
-            matched_nums = []
-            all_resolved = True
-            for tok in tokens:
-                tok = tok.strip()
-                if not tok:
-                    continue
-                m_doi = DOI_IN_PAYLOAD_RE.fullmatch(tok)
-                if not m_doi:
-                    all_resolved = False
-                    break
-                d_low = m_doi.group(1).rstrip(".").lower()
-                if d_low in doi_to_num:
-                    matched_nums.append(doi_to_num[d_low])
-                else:
-                    all_resolved = False
-                    break
-            if all_resolved and matched_nums:
-                replacements.append((m.start(), m.end(), sorted(set(matched_nums))))
-
-        if not replacements:
-            return
-
-        # Пересобираем только текстовые runs абзаца, сохраняя pPr, закладки и нетекстовые узлы
-        new_run_els = []
-        cursor = 0
-
-        def emit_slice(a: int, b: int):
-            idx = a
-            while idx < b:
-                rPr = char_rPr[idx]
-                nxt = idx + 1
-                while nxt < b and char_rPr[nxt] is rPr:
-                    nxt += 1
-                new_run_els.append(_make_run_el(full_text[idx:nxt], base_rPr=rPr))
-                idx = nxt
-
-        for s, e, nums in replacements:
-            emit_slice(cursor, s)
-            base_rPr = char_rPr[s]
-            new_run_els.extend(_build_citation_elements(nums, style_cfg, base_rPr=base_rPr))
-            cursor = e
-        emit_slice(cursor, len(full_text))
-
-        # Заменяем старые runs в абзаце на пересобранные
-        first_run_pos = None
-        kept_non_runs = []
-        for idx_ch, ch in enumerate(children):
-            if ch in runs:
-                if first_run_pos is None:
-                    first_run_pos = len(kept_non_runs)
-            else:
-                kept_non_runs.append(ch)
-
-        if first_run_pos is None:
-            first_run_pos = len(kept_non_runs)
-
-        final_children = kept_non_runs[:first_run_pos] + new_run_els + kept_non_runs[first_run_pos:]
-        for ch in orig_children:
-            p_el.remove(ch)
-        for ch in final_children:
-            p_el.append(ch)
-
-    for p in doc.paragraphs:
-        _process_para_backfill(p)
-    for tc in doc.element.body.iter(qn("w:tc")):
-        for p_el in tc.findall(qn("w:p")):
-            _process_para_backfill(docx.text.paragraph.Paragraph(p_el, doc))
 
 def process_and_export_docx(file_bytes: bytes, blocks: list[dict], style_cfg: dict) -> tuple[bytes, dict, dict]:
     doc = docx.Document(io.BytesIO(file_bytes))
@@ -1569,12 +1534,12 @@ def process_and_export_docx(file_bytes: bytes, blocks: list[dict], style_cfg: di
     entity_data = build_all_entity_maps(blocks)
     cit_plan = compute_citation_plan(blocks, existing_refs, entity_data, style_cfg)
 
-    # 1. Конвертация Unicode sub/sup во всех абзацах
+    # 1. Конвертация Unicode sub/sup
     if style_cfg.get("convert_unicode_scripts", True):
         for p in orig_paras:
             convert_unicode_scripts_in_paragraph(p)
 
-    # 2. Заголовки H1–H3 (сохраняем исходный шрифт, размер и оформление) + закладки
+    # 2. Заголовки H1–H3 с сохранением исходного стиля
     first_h1_para = None
     toc_entries = []
     sec_p_map = entity_data["p_idx_to_new"]["sec"]
@@ -1597,19 +1562,18 @@ def process_and_export_docx(file_bytes: bytes, blocks: list[dict], style_cfg: di
     for p_idx, eq_num in entity_data["p_idx_to_new"]["eq"].items():
         format_equation_paragraph(orig_paras[p_idx], eq_num, style_cfg, text_w_twips, bm_counter)
 
-    # 4. Подписи рисунков, схем, таблиц + ссылки внутри подписей
+    # 4. Подписи рисунков, схем, таблиц
     for kind in ("fig", "sch", "tbl"):
         for p_idx, new_n in entity_data["p_idx_to_new"][kind].items():
             p = orig_paras[p_idx]
             format_caption_paragraph(p, kind, new_n, style_cfg, bm_counter)
             rewrite_paragraph_crossrefs_and_citations(p, entity_data, cit_plan, style_cfg)
 
-    # 5. Основной текст
+    # 5. Основной текст и ячейки таблиц
     for b in blocks:
         if b["role"] == "Body text":
             rewrite_paragraph_crossrefs_and_citations(orig_paras[b["p_idx"]], entity_data, cit_plan, style_cfg)
 
-    # 5б. Ячейки таблиц (Unicode sub/sup + перенумерация и кликабельные ссылки внутри всех таблиц)
     convert_uni = bool(style_cfg.get("convert_unicode_scripts", True))
     for tc in doc.element.body.iter(qn("w:tc")):
         for p_el in tc.findall(qn("w:p")):
@@ -1618,18 +1582,20 @@ def process_and_export_docx(file_bytes: bytes, blocks: list[dict], style_cfg: di
                 convert_unicode_scripts_in_paragraph(cp)
             rewrite_paragraph_crossrefs_and_citations(cp, entity_data, cit_plan, style_cfg)
 
-    # 6. Пересборка раздела References (через ref_formatter + Crossref)
+    # 6. Пересборка References (Crossref)
     ref_blocks = [b for b in blocks if b["role"] == "References"]
     ref_heading_block = next((b for b in blocks if b["role"] == "References heading"), None)
     ordered_refs = cit_plan["ordered_refs"]
     ref_style_cfg = style_cfg.get("ref_style", ref_formatter.DEFAULT_REF_STYLE_CONFIG)
     formatted_ref_results = []
+    ref_p_els: set = set()
 
     ref_heading_p = None
     if ref_heading_block is not None:
         ref_heading_p = orig_paras[ref_heading_block["p_idx"]]
         _strip_paragraph_numbering(ref_heading_p)
         add_bookmark_to_paragraph(ref_heading_p, "sec_references", bm_counter.next())
+        ref_p_els.add(ref_heading_p._p)
 
     if ordered_refs:
         pbar = st.progress(0.0, text="Форматирование References (Crossref)...")
@@ -1654,6 +1620,7 @@ def process_and_export_docx(file_bytes: bytes, blocks: list[dict], style_cfg: di
         else:
             ref_heading_p = doc.add_paragraph("References")
             add_bookmark_to_paragraph(ref_heading_p, "sec_references", bm_counter.next())
+            ref_p_els.add(ref_heading_p._p)
             insert_anchor_p = doc.add_paragraph()
 
         ref_fmt = style_cfg.get("ref_num_format", "[{n}]\t")
@@ -1669,20 +1636,19 @@ def process_and_export_docx(file_bytes: bytes, blocks: list[dict], style_cfg: di
             _strip_paragraph_numbering(rp)
             ref_formatter.write_formatted_ref_to_paragraph(rp, num_prefix, res, ref_style_cfg)
             add_bookmark_to_paragraph(rp, f"ref_{r_item['new_num']}", bm_counter.next())
+            ref_p_els.add(rp._p)
 
-    # 6б. Обратное сопоставление: заменяем любые оставшиеся [doi] в тексте и таблицах по готовому списку References
-    if ordered_refs:
-        _backfill_unreplaced_dois_from_refs(doc, ordered_refs, style_cfg)
+        # Обратная сверка оставшихся [doi] по готовому списку References
+        _backfill_unreplaced_dois_from_refs(doc, ordered_refs, style_cfg, skip_p_els=ref_p_els)
 
     cit_plan["formatted_results"] = formatted_ref_results
 
-    # 7. Оглавление (Contents / 0. Contents) перед первым H1 с точками-заполнителями и PAGEREF
+    # 7. Оглавление перед первым H1
     toc_mode = style_cfg.get("toc_mode", "Нет")
     if toc_mode != "Нет" and first_h1_para is not None and toc_entries:
         toc_h = _insert_paragraph_before(first_h1_para, toc_mode)
         _strip_paragraph_numbering(toc_h)
         toc_h.paragraph_format.space_after = Pt(6)
-        # Копируем форматирование runs первого заголовка H1 для заголовка оглавления
         first_h1_r = first_h1_para._p.find(qn("w:r"))
         if first_h1_r is not None and first_h1_r.find(qn("w:rPr")) is not None:
             toc_r = toc_h._p.find(qn("w:r"))
@@ -1723,11 +1689,35 @@ def _nat_token_key(tok: str):
 
 def run_diagnostics(blocks: list[dict], entity_data: dict, cit_plan: dict) -> list[tuple[str, str]]:
     issues = []
+
+    # Проверка иерархии и нумерации заголовков H1..Hlast (без автоизменения ролей)
+    sec_list = entity_data["lists"]["sec"]
+    seen_h1 = False
+    seen_h2 = False
+    prev_h1_old = 0
+    for item in sec_list:
+        role = item["role"]
+        title_short = item["text"][:60]
+        if role == "H1 (Section)":
+            seen_h1 = True
+            seen_h2 = False
+            if item["old"] and item["old"].isdigit():
+                n_old = int(item["old"])
+                if prev_h1_old and n_old != prev_h1_old + 1:
+                    issues.append(("warning", f"Заголовок H1 «{title_short}»: исходный номер {n_old} идёт после {prev_h1_old} (перенумерован в {item['new']})."))
+                prev_h1_old = n_old
+        elif role == "H2 (Subsection)":
+            if not seen_h1:
+                issues.append(("warning", f"Заголовок H2 «{title_short}» идёт до первого H1 — при необходимости измените роль вручную на вкладке 2."))
+            seen_h2 = True
+        elif role == "H3 (Sub-subsection)":
+            if not seen_h2:
+                issues.append(("warning", f"Заголовок H3 «{title_short}» идёт без предшествующего H2 — при необходимости измените роль вручную на вкладке 2."))
+
     fig_map = entity_data["maps"]["fig"]
     sch_map = entity_data["maps"]["sch"]
     tbl_map = entity_data["maps"]["tbl"]
 
-    # Собираем доступные панели из подписей для проверки (a)/(b) и a)/b)
     avail_panels = {"fig": {}, "sch": {}}
     for kind in ("fig", "sch"):
         for item in entity_data["lists"][kind]:
@@ -1813,8 +1803,9 @@ def run_diagnostics(blocks: list[dict], entity_data: dict, cit_plan: dict) -> li
         issues.append(("success", "Критичных проблем парности и нумерации не обнаружено."))
     return issues
 
+
 # ==============================================================================
-# 7. ИНТЕРФЕЙС STREAMLIT (4 ВКЛАДКИ)
+# 7. ИНТЕРФЕЙС STREAMLIT
 # ==============================================================================
 
 def render_tab_style():
@@ -1973,6 +1964,7 @@ def render_tab_style():
         f"<div style='padding:10px;border:1px solid #ddd;border-radius:6px;background:#fafafa;'><b>Предпросмотр ссылки:</b><br>{preview_html}</div>",
         unsafe_allow_html=True,
     )
+
 
 def render_tab_upload_and_tag():
     up = st.file_uploader("Загрузить рукопись (.doc / .docx)", type=["docx", "doc"])
