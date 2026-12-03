@@ -40,6 +40,7 @@ DEFAULT_JOURNAL_STYLE = {
     "preset_name": "Default Journal",
     "link_color": "#000000",
     "link_bold": False,
+    "obj_link_bold": True,
     "link_underline": False,
     # Заголовки и оглавление
     "number_headings": True,
@@ -70,10 +71,6 @@ DEFAULT_JOURNAL_STYLE = {
     "eq_num_format": "({n})",  # "({n})" | "[{n}]"
     "eq_ref_prefix": "Eq.",
     "eq_ref_plural": "Eqs.",
-    # Цитирования
-    "cit_style": "brackets",  # "brackets" | "sup" | "sup_parens"
-    "cit_comma_space": True,  # [1, 2, 5] vs [1,2,5]
-    "cit_punct_pos": "before",  # "before" (...xxx [1].) | "after" (...xxx.^[1])
     # Цитирования
     "cit_input_mode": "brackets",  # "brackets" | "superscript"
     "cit_style": "brackets",  # "brackets" | "sup" | "sup_parens"
@@ -485,9 +482,9 @@ def parse_citation_payload(payload: str) -> list[dict]:
     return items
 
 
+_ONE_CIT_ATOM = r"(?:(?:https?://(?:dx\.)?doi\.org/|doi:\s*)?10\.\d{4,9}/[^\s,;\]\)]+|\d+(?:\s*[-–—]\s*\d+)?)"
 BRACKET_CIT_RE = re.compile(
-    r"(?<!Eq\.\s)(?<!Eqs\.\s)(?<!Equation\s)(?<!Equations\s)"
-    r"(?<![A-Za-z0-9_])\[((?:(?:\d+(?:\s*[-–—]\s*\d+)?|(?:https?://(?:dx\.)?doi\.org/|doi\s*:\s*)?10\.\d{4,9}/[^\s,;\]\)]+)(?:\s*[,;]\s*)?)+)\](?![A-Za-z0-9_])",
+    rf"\[\s*({_ONE_CIT_ATOM}(?:\s*(?:[,;]|\s+[-–—]\s+)\s*{_ONE_CIT_ATOM})*)\s*\]",
     re.IGNORECASE,
 )
 
@@ -773,7 +770,7 @@ def resolve_citation_items_to_new_nums(items: list[dict], cit_plan: dict) -> lis
     nums = []
     for it in items:
         if it["type"] == "doi":
-            d = it["value"]
+            d = it["value"].strip().lower()
             n = key_to_new.get(("old", doi_to_old[d])) if d in doi_to_old else key_to_new.get(("doi", d))
         else:
             n = key_to_new.get(("old", it["value"]))
@@ -1046,15 +1043,15 @@ def format_caption_paragraph(paragraph, kind: str, new_num: int, style_cfg: dict
 
 
 def _flatten_paragraph_children(p_el) -> list:
-    """Извлекает дочерние элементы абзаца, разворачивая теги w:sdt и старые внутренние w:hyperlink."""
+    """Извлекает дочерние элементы абзаца, разворачивая теги w:sdt и любые w:hyperlink (включая авто-URL для DOI)."""
     flat = []
     for ch in list(p_el):
         if ch.tag == qn("w:sdt"):
             sdt_content = ch.find(qn("w:sdtContent"))
             if sdt_content is not None:
                 flat.extend(_flatten_paragraph_children(sdt_content))
-        elif ch.tag == qn("w:hyperlink") and ch.get(qn("w:anchor")):
-            # Старую внутреннюю гиперссылку разворачиваем в обычные runs для пересборки
+        elif ch.tag == qn("w:hyperlink"):
+            # Разворачиваем как внутренние закладки (w:anchor), так и авто-ссылки Word (r:id) на DOI
             for sub in list(ch):
                 if sub.tag == qn("w:r"):
                     flat.append(sub)
