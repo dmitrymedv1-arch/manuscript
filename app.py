@@ -443,26 +443,45 @@ def parse_caption_panels(caption_text: str) -> dict[str, str]:
     return panels
 
 
-def parse_citation_payload(inner: str) -> list[dict]:
-    """Разбирает содержимое скобок или надстрочной ссылки (числа, диапазоны, DOI)."""
+DOI_IN_PAYLOAD_RE = re.compile(r"(?:https?://(?:dx\.)?doi\.org/|doi:\s*)?(10\.\d{4,9}/[^\s,;\]\)]+)", re.IGNORECASE)
+
+
+def parse_citation_payload(payload: str) -> list[dict]:
+    """
+    Разбирает содержимое скобок [...] или надстрочной ссылки:
+    - одиночные и диапазоны чисел: '1', '1-3', '1, 4, 6–8'
+    - одиночные и перечисленные DOI: '10.1016/a', '10.1016/a, 10.1016/b', '10.1016/a - 10.1016/b'
+    """
     items = []
-    for part in re.split(r"[,;]", inner):
-        p = part.strip()
-        if not p:
+    # Разделяем по запятой, точке с запятой или по ' - ' / ' – ' / ' — ' (с пробелами, чтобы не рвать дефисы внутри DOI)
+    tokens = re.split(r"\s*[,;]\s*|\s+[-–—]\s+", payload.strip())
+    for tok in tokens:
+        tok = tok.strip()
+        if not tok:
             continue
-        doi = ref_formatter.extract_doi_from_text(p)
-        if doi:
-            items.append({"type": "doi", "value": doi.lower(), "orig": doi})
+        m_doi = DOI_IN_PAYLOAD_RE.fullmatch(tok)
+        if m_doi:
+            clean_doi = m_doi.group(1).rstrip(".")
+            items.append({"type": "doi", "value": clean_doi.lower(), "orig": clean_doi})
             continue
-        m_range = re.match(r"^(\d+)\s*[-–—]\s*(\d+)$", p)
-        if m_range:
-            a, b = int(m_range.group(1)), int(m_range.group(2))
-            if a <= b and (b - a) < 500:
+        # Проверяем число или числовой диапазон (1-5, 1–5)
+        m_rng = re.fullmatch(r"(\d+)\s*[-–—]\s*(\d+)", tok)
+        if m_rng:
+            a, b = int(m_rng.group(1)), int(m_rng.group(2))
+            if 1 <= a <= b <= 5000 and (b - a) <= 200:
                 for n in range(a, b + 1):
                     items.append({"type": "num", "value": n})
-            continue
-        if p.isdigit():
-            items.append({"type": "num", "value": int(p)})
+            else:
+                return []
+        elif tok.isdigit():
+            n = int(tok)
+            if 1 <= n <= 5000:
+                items.append({"type": "num", "value": n})
+            else:
+                return []
+        else:
+            # Если в скобках встретился посторонний текст (например [n], [a-z], [see text]), это не цитирование
+            return []
     return items
 
 
