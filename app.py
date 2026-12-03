@@ -1075,11 +1075,15 @@ def rewrite_paragraph_crossrefs_and_citations(paragraph, entity_data: dict, cit_
         return bool(el.findall(qn("w:t")) or el.findall(qn("w:br")))
 
     for ch in children:
-        if ch.tag == qn("w:pPr") or ch.tag in (qn("w:bookmarkStart"), qn("w:bookmarkEnd")):
+        if ch.tag == qn("w:pPr"):
             if curr_runs:
                 segments.append(("runs", curr_runs))
                 curr_runs = []
             segments.append(("opaque", ch))
+        elif ch.tag in (qn("w:bookmarkStart"), qn("w:bookmarkEnd")):
+            # Сохраняем закладку, не разрывая цепочку текстовых runs
+            if not curr_runs:
+                segments.append(("opaque", ch))
         elif is_plain_text_run(ch):
             curr_runs.append(ch)
         else:
@@ -1087,8 +1091,6 @@ def rewrite_paragraph_crossrefs_and_citations(paragraph, entity_data: dict, cit_
                 segments.append(("runs", curr_runs))
                 curr_runs = []
             segments.append(("opaque", ch))
-    if curr_runs:
-        segments.append(("runs", curr_runs))
 
     new_children = []
     for seg_type, payload in segments:
@@ -1443,6 +1445,120 @@ def _update_heading_keep_style(paragraph, level: int, new_sec: str, num_headings
 
     return clean_title
 
+_BACKFILL_BRACKET_RE = re.compile(r"\[([^\[\]]{6,})\]")
+
+
+def _backfill_unreplaced_dois_from_refs(doc, ordered_refs: list[dict], style_cfg: dict):
+    """
+    Обратное сопоставление по уже собранному списку References:
+    находит в тексте, подписях и таблицах любые оставшиеся [doi] / [doi1; doi2] / [doi1 - doi2]
+    и заменяет их на кликабельные номера [new_num] -> #ref_{new_num}.
+    """
+    doi_to_num: dict[str, int] = {}
+    for r_item in ordered_refs:
+        d = (r_item.get("doi") or "").strip().lower()
+        if d:
+            doi_to_num[d] = int(r_item["new_num"])
+
+    if not doi_to_num:
+        return
+
+    def _process_para_backfill(paragraph):
+        p_el = paragraph._p
+        orig_children = list(p_el)
+        children = _flatten_paragraph_children(p_el)
+
+        # Собираем плоский список текстовых runs, чтобы склеить разорванные части [10.1016/...]
+        runs = [ch for ch in children if ch.tag == qn("w:r") and ch.findall(qn("w:t"))]
+        if not runs:
+            return
+
+        chars, char_rPr = [], []
+        for r in runs:
+            rPr = r.find(qn("w:rPr"))
+            txt = "".join(t.text or "" for t in r.findall(qn("w:t")))
+            for c in txt:
+                chars.append(c)
+                char_rPr.append(rPr)
+
+        full_text = "".join(chars)
+        if "10." not in full_text:
+            return
+
+        replacements = []
+        for m in _BACKFILL_BRACKET_RE.finditer(full_text):
+            inner = m.group(1)
+            if "10." not in inner:
+                continue
+            tokens = re.split(r"\s*[,;]\s*|\s+[-–—]\s+", inner.strip())
+            matched_nums = []
+            all_resolved = True
+            for tok in tokens:
+                tok = tok.strip()
+                if not tok:
+                    continue
+                m_doi = DOI_IN_PAYLOAD_RE.fullmatch(tok)
+                if not m_doi:
+                    all_resolved = False
+                    break
+                d_low = m_doi.group(1).rstrip(".").lower()
+                if d_low in doi_to_num:
+                    matched_nums.append(doi_to_num[d_low])
+                else:
+                    all_resolved = False
+                    break
+            if all_resolved and matched_nums:
+                replacements.append((m.start(), m.end(), sorted(set(matched_nums))))
+
+        if not replacements:
+            return
+
+        # Пересобираем только текстовые runs абзаца, сохраняя pPr, закладки и нетекстовые узлы
+        new_run_els = []
+        cursor = 0
+
+        def emit_slice(a: int, b: int):
+            idx = a
+            while idx < b:
+                rPr = char_rPr[idx]
+                nxt = idx + 1
+                while nxt < b and char_rPr[nxt] is rPr:
+                    nxt += 1
+                new_run_els.append(_make_run_el(full_text[idx:nxt], base_rPr=rPr))
+                idx = nxt
+
+        for s, e, nums in replacements:
+            emit_slice(cursor, s)
+            base_rPr = char_rPr[s]
+            new_run_els.extend(_build_citation_elements(nums, style_cfg, base_rPr=base_rPr))
+            cursor = e
+        emit_slice(cursor, len(full_text))
+
+        # Заменяем старые runs в абзаце на пересобранные
+        first_run_pos = None
+        kept_non_runs = []
+        for idx_ch, ch in enumerate(children):
+            if ch in runs:
+                if first_run_pos is None:
+                    first_run_pos = len(kept_non_runs)
+            else:
+                kept_non_runs.append(ch)
+
+        if first_run_pos is None:
+            first_run_pos = len(kept_non_runs)
+
+        final_children = kept_non_runs[:first_run_pos] + new_run_els + kept_non_runs[first_run_pos:]
+        for ch in orig_children:
+            p_el.remove(ch)
+        for ch in final_children:
+            p_el.append(ch)
+
+    for p in doc.paragraphs:
+        _process_para_backfill(p)
+    for tc in doc.element.body.iter(qn("w:tc")):
+        for p_el in tc.findall(qn("w:p")):
+            _process_para_backfill(docx.text.paragraph.Paragraph(p_el, doc))
+
 def process_and_export_docx(file_bytes: bytes, blocks: list[dict], style_cfg: dict) -> tuple[bytes, dict, dict]:
     doc = docx.Document(io.BytesIO(file_bytes))
     orig_paras = list(doc.paragraphs)
@@ -1553,6 +1669,10 @@ def process_and_export_docx(file_bytes: bytes, blocks: list[dict], style_cfg: di
             _strip_paragraph_numbering(rp)
             ref_formatter.write_formatted_ref_to_paragraph(rp, num_prefix, res, ref_style_cfg)
             add_bookmark_to_paragraph(rp, f"ref_{r_item['new_num']}", bm_counter.next())
+
+    # 6б. Обратное сопоставление: заменяем любые оставшиеся [doi] в тексте и таблицах по готовому списку References
+    if ordered_refs:
+        _backfill_unreplaced_dois_from_refs(doc, ordered_refs, style_cfg)
 
     cit_plan["formatted_results"] = formatted_ref_results
 
