@@ -1,4 +1,5 @@
 import copy
+import html as _html
 import io
 import json
 import os
@@ -14,6 +15,7 @@ from docx.oxml.ns import qn
 from docx.shared import Cm, Pt
 import pandas as pd
 import streamlit as st
+import streamlit.components.v1 as components
 
 import ref_formatter
 
@@ -35,6 +37,14 @@ BLOCK_ROLES = [
     "References heading",
     "References",
 ]
+
+DEFAULT_SCRIPT_RULES_CFG = {
+    "unit_format": "power",          # "power" (W·cm^{−2}) | "slash" (W/cm^{2})
+    "unit_sep": "·",                 # "·" | " "
+    "use_typographic_minus": True,   # "−" (U+2212) вместо "-" / "–"
+    "decisions": {},                 # {item_key: {"status": "accepted"|"rejected"|"pending", "markup": str, "variants": list[str], "whole_word": bool, "category": str}}
+    "custom_rules": [],              # [{"id": str, "pattern": str, "markup": str, "whole_word": bool, "enabled": bool}]
+}
 
 DEFAULT_JOURNAL_STYLE = {
     "preset_name": "Default Journal",
@@ -73,6 +83,7 @@ DEFAULT_JOURNAL_STYLE = {
     "ref_num_format": "[{n}]\t",
     "ref_style": copy.deepcopy(ref_formatter.DEFAULT_REF_STYLE_CONFIG),
     "convert_unicode_scripts": True,
+    "script_rules": copy.deepcopy(DEFAULT_SCRIPT_RULES_CFG),
 }
 
 UNICODE_SUB_MAP = str.maketrans({
@@ -130,6 +141,8 @@ _BARE_DOI_LIST_RE = re.compile(
 def init_session_state():
     if "style_cfg" not in st.session_state:
         st.session_state.style_cfg = copy.deepcopy(DEFAULT_JOURNAL_STYLE)
+    if "script_rules" not in st.session_state.style_cfg:
+        st.session_state.style_cfg["script_rules"] = copy.deepcopy(DEFAULT_SCRIPT_RULES_CFG)
     if "docx_bytes" not in st.session_state:
         st.session_state.docx_bytes = None
     if "docx_name" not in st.session_state:
@@ -142,6 +155,8 @@ def init_session_state():
         st.session_state.output_docx_bytes = None
     if "diagnostics" not in st.session_state:
         st.session_state.diagnostics = []
+    if "script_editing_key" not in st.session_state:
+        st.session_state.script_editing_key = None
 
 
 def convert_doc_to_docx(file_bytes: bytes, orig_name: str) -> bytes:
@@ -751,6 +766,483 @@ def resolve_citation_items_to_new_nums(items: list[dict], cit_plan: dict) -> lis
 
 
 # ==============================================================================
+# 4.5. СКАНЕР И РАЗМЕТКА ИНДЕКСОВ, ЕДИНИЦ И ХИМИЧЕСКИХ ФОРМУЛ
+# ==============================================================================
+
+_UNIT_ATOM = (
+    r"(?:mW|kW|MW|μW|µW|W|mA|μA|µA|kA|A|mV|kV|V|mΩ|kΩ|MΩ|Ω|Ohm|mS|μS|µS|S|"
+    r"kJ|MJ|J|eV|meV|keV|MeV|Hz|kHz|MHz|GHz|Pa|kPa|MPa|GPa|bar|atm|"
+    r"nm|μm|µm|mm|cm|dm|km|m|ng|μg|µg|mg|kg|g|mL|μL|µL|L|"
+    r"mmol|μmol|µmol|mol|min|ms|μs|µs|ns|h|s|K|N|F|mF|μF|µF|C|T|Hz|wt%|mol%|vol%)"
+)
+_UNIT_EXP_CHARS = rf"(?:[-–—−]?\d+|[{_SUP_CHARS}]+)"
+
+_COMPOUND_UNIT_RE = re.compile(
+    rf"(?<![A-Za-z0-9_])"
+    rf"({_UNIT_ATOM})"
+    rf"(?:\s*([·⋅\*/])\s*({_UNIT_ATOM})(?:\^?({_UNIT_EXP_CHARS}))?|"
+    rf"\s+({_UNIT_ATOM})\^?([-–—−]\d+|[{_SUP_CHARS}]+)|"
+    rf"\^?([-–—−]\d+|[{_SUP_CHARS}]+))"
+    rf"(?![A-Za-z0-9_])"
+)
+
+_SCI_NOTATION_RE = re.compile(
+    rf"(?<![A-Za-z0-9_.])"
+    rf"(?:(\d+(?:\.\d+)?)\s*([×x*·])\s*)?"
+    rf"10(?:\^?\s*([-–—−]\s*\d+)|([{_SUP_CHARS}]+)|\^\s*(\d+))"
+    rf"(?![A-Za-z0-9_])"
+)
+
+_CHEM_ELEMENTS = (
+    "He|Li|Be|Ne|Na|Mg|Al|Si|Cl|Ar|Ca|Sc|Ti|Cr|Mn|Fe|Co|Ni|Cu|Zn|Ga|Ge|As|Se|Br|Kr|"
+    "Rb|Sr|Zr|Nb|Mo|Tc|Ru|Rh|Pd|Ag|Cd|In|Sn|Sb|Te|Xe|Cs|Ba|La|Ce|Pr|Nd|Pm|Sm|Eu|Gd|"
+    "Tb|Dy|Ho|Er|Tm|Yb|Lu|Hf|Ta|Re|Os|Ir|Pt|Au|Hg|Tl|Pb|Bi|Po|At|Rn|Fr|Ra|Ac|Th|Pa|"
+    "Np|Pu|Am|Cm|Bk|Cf|Es|Fm|Md|No|Lr|"
+    "H|B|C|N|O|F|P|S|K|V|Y|I|W|U"
+)
+
+_CHEM_ION_RE = re.compile(
+    rf"(?<![A-Za-z0-9_])((?:{_CHEM_ELEMENTS})(?:\d+)?)\s*([2-9]?[+\-−])(?![A-Za-z0-9_])"
+)
+
+_CHEM_FORMULA_RE = re.compile(
+    rf"(?<![A-Za-z0-9_])"
+    rf"((?:\((?:{_CHEM_ELEMENTS})(?:,(?:{_CHEM_ELEMENTS}))+\)|(?:{_CHEM_ELEMENTS}))"
+    rf"(?:(?:[0-9]+(?:\.[0-9]+)?|[{_SUB_CHARS}]+|[0-9]+[-–—−][δxy]|δ)?(?:\((?:{_CHEM_ELEMENTS})(?:,(?:{_CHEM_ELEMENTS}))+\)|(?:{_CHEM_ELEMENTS}))){{1,8}}"
+    rf"(?:[0-9]+(?:\.[0-9]+)?|[{_SUB_CHARS}]+|[0-9]+[-–—−][δxy]))"
+    rf"(?![A-Za-z0-9_])"
+)
+
+_CHEM_SIMPLE_MOL_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(H2O|CO2|O2|N2|H2|CH4|NH3|SO2|NO2|NO3|CO3|SO4|PO4|OH|CeO2|ZrO2|TiO2|SiO2|Al2O3|Fe2O3|Co3O4|NiO|BaO|SrO|La2O3|Y2O3|Gd2O3|Sm2O3)(?![A-Za-z0-9_])"
+)
+
+_MASK_URL_DOI_RE = re.compile(r"https?://\S+|doi:\s*10\.\d{4,9}/\S+|10\.\d{4,9}/\S+", re.IGNORECASE)
+
+
+def _normalize_exp_str(raw_exp: str, use_typographic_minus: bool = True) -> str:
+    if not raw_exp:
+        return ""
+    s = raw_exp.translate(UNICODE_SUP_MAP).replace(" ", "")
+    if use_typographic_minus:
+        s = re.sub(r"[-–—]", "−", s)
+    else:
+        s = re.sub(r"[–—−]", "-", s)
+    return s
+
+
+def _negate_exp(exp_norm: str, use_typographic_minus: bool = True) -> str:
+    minus = "−" if use_typographic_minus else "-"
+    if not exp_norm:
+        return f"{minus}1"
+    if exp_norm[0] in "-–—−":
+        val = exp_norm[1:]
+        return "" if val == "1" else val
+    return f"{minus}{exp_norm}"
+
+
+def _format_unit_markup(u1: str, u2: str | None, exp2_signed: str, script_cfg: dict) -> str:
+    unit_format = script_cfg.get("unit_format", "power")
+    sep = script_cfg.get("unit_sep", "·")
+    use_minus = bool(script_cfg.get("use_typographic_minus", True))
+    minus = "−" if use_minus else "-"
+
+    if not u2:
+        exp_clean = _normalize_exp_str(exp2_signed, use_minus)
+        return f"{u1}^{{{exp_clean}}}" if exp_clean else u1
+
+    exp_clean = _normalize_exp_str(exp2_signed, use_minus)
+    is_neg = exp_clean.startswith(("-", "−"))
+
+    if unit_format == "slash" and is_neg:
+        pos_exp = exp_clean.lstrip("-−")
+        if pos_exp == "1":
+            return f"{u1}/{u2}"
+        return f"{u1}/{u2}^{{{pos_exp}}}"
+
+    # power format (or positive exponent)
+    if exp_clean in ("", "1"):
+        return f"{u1}{sep}{u2}"
+    if exp_clean in ("-1", "−1"):
+        return f"{u1}{sep}{u2}^{{{minus}1}}"
+    return f"{u1}{sep}{u2}^{{{exp_clean}}}"
+
+
+def _format_chem_formula_markup(raw_formula: str, use_typographic_minus: bool = True) -> str:
+    s = raw_formula.translate(UNICODE_SUB_MAP)
+    minus = "−" if use_typographic_minus else "-"
+    s = re.sub(
+        r"(\d+(?:\.\d+)?(?:[-–—−][δxy])?)",
+        lambda m: f"_{{{re.sub(r'[-–—−]', minus, m.group(1))}}}",
+        s,
+    )
+    return s
+
+
+def script_markup_to_html(markup_text: str) -> str:
+    """Рендерит разметку (^{sup}, _{sub}, **bold**, *italic*) в безопасный HTML."""
+    s = _html.escape(str(markup_text or ""))
+    s = re.sub(r"_\{([^{}]+)\}", r"<sub>\1</sub>", s)
+    s = re.sub(r"\^\{([^{}]+)\}", r"<sup>\1</sup>", s)
+    s = re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", s)
+    s = re.sub(r"\*(.+?)\*", r"<em>\1</em>", s)
+    return s
+
+
+def parse_script_markup_to_tokens(markup_text: str) -> list[dict]:
+    """Разбирает разметку (^{sup}, _{sub}, **bold**, *italic*) в список токенов для Word XML."""
+    token_re = re.compile(r"(\^\{[^{}]+\}|_\{[^{}]+\}|\*\*[^*]+\*\*|\*[^*]+\*)")
+    tokens = []
+    pos = 0
+    for m in token_re.finditer(markup_text):
+        if m.start() > pos:
+            tokens.append({"text": markup_text[pos:m.start()], "bold": None, "italic": None, "vert_align": None})
+        chunk = m.group(0)
+        if chunk.startswith("^{") and chunk.endswith("}"):
+            tokens.append({"text": chunk[2:-1], "bold": None, "italic": None, "vert_align": "superscript"})
+        elif chunk.startswith("_{") and chunk.endswith("}"):
+            tokens.append({"text": chunk[2:-1], "bold": None, "italic": None, "vert_align": "subscript"})
+        elif chunk.startswith("**") and chunk.endswith("**"):
+            tokens.append({"text": chunk[2:-2], "bold": True, "italic": None, "vert_align": None})
+        elif chunk.startswith("*") and chunk.endswith("*"):
+            tokens.append({"text": chunk[1:-1], "bold": None, "italic": True, "vert_align": None})
+        pos = m.end()
+    if pos < len(markup_text):
+        tokens.append({"text": markup_text[pos:], "bold": None, "italic": None, "vert_align": None})
+    return tokens
+
+
+def suggest_custom_markup(pattern: str, script_cfg: dict | None = None) -> str:
+    """Автоматически предлагает разметку для пользовательского элемента (например, Rp -> *R*_{p})."""
+    s = pattern.strip()
+    if not s:
+        return ""
+    cfg = script_cfg or DEFAULT_SCRIPT_RULES_CFG
+    use_minus = bool(cfg.get("use_typographic_minus", True))
+
+    # 1. Единица измерения
+    m_u = _COMPOUND_UNIT_RE.fullmatch(s)
+    if m_u:
+        u1 = m_u.group(1)
+        if m_u.group(2):
+            op, u2, exp2 = m_u.group(2), m_u.group(3), m_u.group(4) or "1"
+            exp_signed = _negate_exp(_normalize_exp_str(exp2, use_minus), use_minus) if op == "/" else _normalize_exp_str(exp2, use_minus)
+            return _format_unit_markup(u1, u2, exp_signed, cfg)
+        if m_u.group(5):
+            return _format_unit_markup(u1, m_u.group(5), _normalize_exp_str(m_u.group(6), use_minus), cfg)
+        if m_u.group(7):
+            return _format_unit_markup(u1, None, _normalize_exp_str(m_u.group(7), use_minus), cfg)
+
+    # 2. Физическая величина вида Rp, Ea, Tg, R0, j0, V_oc
+    m_phys = re.fullmatch(r"([A-Za-z])([a-z0-9]{1,3})", s)
+    if m_phys and s not in ("cm", "mm", "nm", "km", "mg", "kg", "ms", "ns", "wt", "mol", "vol", "bar", "atm", "min"):
+        return f"*{m_phys.group(1)}*_{{{m_phys.group(2)}}}"
+
+    # 3. Парциальное давление вида pO2, pH2O
+    m_p = re.fullmatch(r"(p)([A-Z][A-Za-z0-9]+)", s)
+    if m_p:
+        return f"*{m_p.group(1)}*_{{{_format_chem_formula_markup(m_p.group(2), use_minus)}}}"
+
+    # 4. Химическая формула с цифрами
+    if re.search(r"[A-Za-z]\d", s):
+        return _format_chem_formula_markup(s, use_minus)
+
+    return s
+
+
+def _extract_snippet(text: str, start: int, end: int, radius: int = 38) -> str:
+    lo = max(0, start - radius)
+    hi = min(len(text), end + radius)
+    prefix = "…" if lo > 0 else ""
+    suffix = "…" if hi < len(text) else ""
+    return f"{prefix}{text[lo:hi].strip()}{suffix}"
+
+
+def scan_document_scripts_and_units(blocks: list[dict], script_cfg: dict) -> list[dict]:
+    """Сканирует текст и таблицы (без References/Ignore/Equation), группирует единицы, формулы и степени."""
+    use_minus = bool(script_cfg.get("use_typographic_minus", True))
+    minus = "−" if use_minus else "-"
+
+    text_sources: list[str] = []
+    for b in blocks:
+        if b["role"] in ("Body text", "Figure caption", "Scheme caption", "Table caption"):
+            if b["raw_text"]:
+                text_sources.append(b["raw_text"])
+        for tline in b.get("table_marked_lines", []):
+            clean_tl = re.sub(r"@@SUP\[(.*?)\]@@", r"\1", tline)
+            if clean_tl.strip():
+                text_sources.append(clean_tl)
+    if blocks:
+        for tline in blocks[0].get("orphan_table_lines", []):
+            clean_tl = re.sub(r"@@SUP\[(.*?)\]@@", r"\1", tline)
+            if clean_tl.strip():
+                text_sources.append(clean_tl)
+
+    groups: dict[str, dict] = {}
+
+    def _add_hit(key: str, category: str, variant: str, suggested_markup: str, whole_word: bool, snippet: str):
+        if key not in groups:
+            groups[key] = {
+                "key": key,
+                "category": category,
+                "variants": {},
+                "count": 0,
+                "suggested_markup": suggested_markup,
+                "whole_word": whole_word,
+                "snippets": [],
+            }
+        g = groups[key]
+        g["variants"][variant] = g["variants"].get(variant, 0) + 1
+        g["count"] += 1
+        if len(g["snippets"]) < 2 and snippet not in g["snippets"]:
+            g["snippets"].append(snippet)
+
+    for src_text in text_sources:
+        # Маскируем DOI и URL пробелами той же длины, чтобы сохранить индексы срезов
+        masked = _MASK_URL_DOI_RE.sub(lambda m: " " * len(m.group(0)), src_text)
+
+        # 1. Единицы измерения
+        for m in _COMPOUND_UNIT_RE.finditer(masked):
+            raw_tok = m.group(0)
+            u1 = m.group(1)
+            if m.group(2):
+                op, u2, exp2 = m.group(2), m.group(3), m.group(4) or "1"
+                exp_norm = _normalize_exp_str(exp2, use_minus)
+                exp_signed = _negate_exp(exp_norm, use_minus) if op == "/" else exp_norm
+                canon_exp = exp_signed.replace("−", "-")
+                key = f"unit:{u1}|{u2}^{canon_exp}"
+                suggested = _format_unit_markup(u1, u2, exp_signed, script_cfg)
+            elif m.group(5):
+                u2 = m.group(5)
+                exp_signed = _normalize_exp_str(m.group(6), use_minus)
+                canon_exp = exp_signed.replace("−", "-")
+                key = f"unit:{u1}|{u2}^{canon_exp}"
+                suggested = _format_unit_markup(u1, u2, exp_signed, script_cfg)
+            else:
+                exp_signed = _normalize_exp_str(m.group(7), use_minus)
+                canon_exp = exp_signed.replace("−", "-")
+                key = f"unit:{u1}^{canon_exp}"
+                suggested = _format_unit_markup(u1, None, exp_signed, script_cfg)
+            _add_hit(key, "Единицы измерения", raw_tok, suggested, False, _extract_snippet(src_text, m.start(), m.end()))
+
+        # 2. Степени десятки
+        for m in _SCI_NOTATION_RE.finditer(masked):
+            raw_tok = m.group(0)
+            coef = m.group(1)
+            exp_raw = m.group(3) or m.group(4) or m.group(5) or ""
+            exp_norm = _normalize_exp_str(exp_raw, use_minus)
+            if coef:
+                suggested = f"{coef} × 10^{{{exp_norm}}}"
+                key = f"sci:{coef}x10^{exp_norm.replace('−', '-')}"
+            else:
+                suggested = f"10^{{{exp_norm}}}"
+                key = f"sci:10^{exp_norm.replace('−', '-')}"
+            _add_hit(key, "Степени десятки", raw_tok, suggested, False, _extract_snippet(src_text, m.start(), m.end()))
+
+        # 3. Ионы (O2-, Co3+)
+        for m in _CHEM_ION_RE.finditer(masked):
+            raw_tok = m.group(0)
+            base_el, charge = m.group(1), m.group(2)
+            charge_norm = re.sub(r"[-–—−]", minus, charge)
+            base_fmt = _format_chem_formula_markup(base_el, use_minus)
+            suggested = f"{base_fmt}^{{{charge_norm}}}"
+            key = f"chem:{raw_tok}"
+            _add_hit(key, "Химические формулы", raw_tok, suggested, True, _extract_snippet(src_text, m.start(), m.end()))
+
+        # 4. Химические формулы (BaCeO3, (Ba,Sr)ZrO3, H2O, CO2 и т.д.)
+        seen_chem_spans = []
+        for m in _CHEM_FORMULA_RE.finditer(masked):
+            raw_tok = m.group(0)
+            if not re.search(rf"[0-9{_SUB_CHARS}]", raw_tok):
+                continue
+            seen_chem_spans.append((m.start(), m.end()))
+            suggested = _format_chem_formula_markup(raw_tok, use_minus)
+            key = f"chem:{raw_tok.translate(UNICODE_SUB_MAP)}"
+            _add_hit(key, "Химические формулы", raw_tok, suggested, True, _extract_snippet(src_text, m.start(), m.end()))
+
+        for m in _CHEM_SIMPLE_MOL_RE.finditer(masked):
+            if any(a <= m.start() and m.end() <= b for a, b in seen_chem_spans):
+                continue
+            raw_tok = m.group(0)
+            if not re.search(r"\d", raw_tok):
+                continue
+            suggested = _format_chem_formula_markup(raw_tok, use_minus)
+            key = f"chem:{raw_tok}"
+            _add_hit(key, "Химические формулы", raw_tok, suggested, True, _extract_snippet(src_text, m.start(), m.end()))
+
+    # 5. Подсчёт пользовательских правил в документе
+    for crule in script_cfg.get("custom_rules", []):
+        pat = crule.get("pattern", "").strip()
+        if not pat:
+            continue
+        ww = bool(crule.get("whole_word", True))
+        rx = re.compile(rf"(?<![A-Za-z0-9_]){re.escape(pat)}(?![A-Za-z0-9_])" if ww else re.escape(pat))
+        cnt = 0
+        snips = []
+        for src_text in text_sources:
+            masked = _MASK_URL_DOI_RE.sub(lambda m: " " * len(m.group(0)), src_text)
+            for m in rx.finditer(masked):
+                cnt += 1
+                if len(snips) < 2:
+                    sn = _extract_snippet(src_text, m.start(), m.end())
+                    if sn not in snips:
+                        snips.append(sn)
+        c_key = f"custom:{crule['id']}"
+        groups[c_key] = {
+            "key": c_key,
+            "category": "Пользовательские",
+            "variants": {pat: cnt},
+            "count": cnt,
+            "suggested_markup": crule.get("markup", pat),
+            "whole_word": ww,
+            "snippets": snips,
+            "custom_id": crule["id"],
+        }
+
+    result = list(groups.values())
+    result.sort(key=lambda x: (-x["count"], x["category"], x["key"]))
+    return result
+
+
+def collect_active_script_rules(style_cfg: dict) -> list[dict]:
+    """Собирает список активных правил замены для экспорта в .docx."""
+    script_cfg = style_cfg.get("script_rules") or {}
+    decisions = script_cfg.get("decisions") or {}
+    rules = []
+
+    for item_key, dec in decisions.items():
+        if dec.get("status") != "accepted":
+            continue
+        markup = dec.get("markup", "")
+        variants = dec.get("variants") or []
+        ww = bool(dec.get("whole_word", False))
+        for var in variants:
+            if var and markup:
+                rules.append({"pattern": var, "markup": markup, "whole_word": ww})
+
+    for crule in script_cfg.get("custom_rules") or []:
+        if not crule.get("enabled", True):
+            continue
+        pat = (crule.get("pattern") or "").strip()
+        markup = (crule.get("markup") or "").strip()
+        if pat and markup:
+            rules.append({"pattern": pat, "markup": markup, "whole_word": bool(crule.get("whole_word", True))})
+
+    # Сортируем от длинных паттернов к коротким, чтобы W·cm–2 сработал раньше cm–2
+    rules.sort(key=lambda r: -len(r["pattern"]))
+    return rules
+
+
+def apply_script_rules_to_paragraph(paragraph, active_rules: list[dict]):
+    """Применяет принятые правила индексов/единиц к обычным runs абзаца (не трогая гиперссылки и формулы)."""
+    if not active_rules:
+        return
+    p_el = paragraph._p
+    orig_children = list(p_el)
+
+    segments = []
+    curr_runs = []
+    for ch in orig_children:
+        if _is_plain_text_run(ch):
+            curr_runs.append(ch)
+        else:
+            if curr_runs:
+                segments.append(("runs", curr_runs))
+                curr_runs = []
+            segments.append(("opaque", ch))
+    if curr_runs:
+        segments.append(("runs", curr_runs))
+
+    compiled = []
+    for r in active_rules:
+        pat = r["pattern"]
+        rx = re.compile(rf"(?<![A-Za-z0-9_]){re.escape(pat)}(?![A-Za-z0-9_])" if r["whole_word"] else re.escape(pat))
+        compiled.append((rx, parse_script_markup_to_tokens(r["markup"])))
+
+    new_children = []
+    any_changed = False
+
+    for seg_type, payload in segments:
+        if seg_type == "opaque":
+            new_children.append(payload)
+            continue
+
+        runs = payload
+        chars, char_rPr = [], []
+        for r in runs:
+            rPr = r.find(qn("w:rPr"))
+            r_parts = []
+            for sub in r:
+                if sub.tag == qn("w:t") and sub.text:
+                    r_parts.append(sub.text)
+                elif sub.tag == qn("w:br"):
+                    r_parts.append(" ")
+            for c in "".join(r_parts):
+                chars.append(c)
+                char_rPr.append(rPr)
+
+        full_text = "".join(chars)
+        if not full_text.strip():
+            new_children.extend(runs)
+            continue
+
+        # Маскируем DOI/URL, чтобы не повредить ссылки
+        masked = _MASK_URL_DOI_RE.sub(lambda m: " " * len(m.group(0)), full_text)
+        occupied = [False] * len(full_text)
+        replacements = []
+
+        for rx, tokens in compiled:
+            for m in rx.finditer(masked):
+                s_i, e_i = m.start(), m.end()
+                if s_i < e_i and not any(occupied[s_i:e_i]):
+                    for k in range(s_i, e_i):
+                        occupied[k] = True
+                    replacements.append((s_i, e_i, tokens))
+
+        if not replacements:
+            new_children.extend(runs)
+            continue
+
+        any_changed = True
+        replacements.sort(key=lambda x: x[0])
+        cursor = 0
+
+        def emit_slice(a: int, b: int):
+            idx = a
+            while idx < b:
+                rPr = char_rPr[idx]
+                nxt = idx + 1
+                while nxt < b and char_rPr[nxt] is rPr:
+                    nxt += 1
+                new_children.append(_make_run_el(full_text[idx:nxt], base_rPr=rPr))
+                idx = nxt
+
+        for s_i, e_i, tokens in replacements:
+            emit_slice(cursor, s_i)
+            base_rPr = char_rPr[s_i]
+            for tok in tokens:
+                new_children.append(
+                    _make_run_el(
+                        tok["text"],
+                        base_rPr=base_rPr,
+                        bold=tok["bold"],
+                        italic=tok["italic"],
+                        vert_align=tok["vert_align"] if tok["vert_align"] is not None else "baseline",
+                    )
+                )
+            cursor = e_i
+        emit_slice(cursor, len(full_text))
+
+    if not any_changed:
+        return
+
+    for ch in orig_children:
+        p_el.remove(ch)
+    for ch in new_children:
+        p_el.append(ch)
+
+
+# ==============================================================================
 # 5. XML-МОДИФИКАЦИЯ DOCX
 # ==============================================================================
 
@@ -779,7 +1271,7 @@ def add_bookmark_to_paragraph(paragraph, name: str, bm_id: int):
 
 
 def _make_run_el(text: str, base_rPr=None, color_hex: str | None = None, bold: bool | None = None,
-                 underline: bool | None = None, vert_align: str | None = None):
+                 italic: bool | None = None, underline: bool | None = None, vert_align: str | None = None):
     r = OxmlElement("w:r")
     rPr = copy.deepcopy(base_rPr) if base_rPr is not None else OxmlElement("w:rPr")
 
@@ -795,6 +1287,12 @@ def _make_run_el(text: str, base_rPr=None, color_hex: str | None = None, bold: b
             rPr.remove(old_b)
         if bold:
             rPr.append(OxmlElement("w:b"))
+
+    if italic is not None:
+        for old_i in rPr.findall(qn("w:i")):
+            rPr.remove(old_i)
+        if italic:
+            rPr.append(OxmlElement("w:i"))
 
     if underline is not None:
         for old_u in rPr.findall(qn("w:u")):
@@ -1570,6 +2068,7 @@ def process_and_export_docx(file_bytes: bytes, blocks: list[dict], style_cfg: di
     existing_refs = detect_existing_references(blocks)
     entity_data = build_all_entity_maps(blocks)
     cit_plan = compute_citation_plan(blocks, existing_refs, entity_data, style_cfg)
+    active_script_rules = collect_active_script_rules(style_cfg)
 
     # 1. Конвертация Unicode sub/sup
     if style_cfg.get("convert_unicode_scripts", True):
@@ -1605,11 +2104,16 @@ def process_and_export_docx(file_bytes: bytes, blocks: list[dict], style_cfg: di
             p = orig_paras[p_idx]
             format_caption_paragraph(p, kind, new_n, style_cfg, bm_counter)
             rewrite_paragraph_crossrefs_and_citations(p, entity_data, cit_plan, style_cfg)
+            if active_script_rules:
+                apply_script_rules_to_paragraph(p, active_script_rules)
 
     # 5. Основной текст и ячейки таблиц
     for b in blocks:
         if b["role"] == "Body text":
-            rewrite_paragraph_crossrefs_and_citations(orig_paras[b["p_idx"]], entity_data, cit_plan, style_cfg)
+            p = orig_paras[b["p_idx"]]
+            rewrite_paragraph_crossrefs_and_citations(p, entity_data, cit_plan, style_cfg)
+            if active_script_rules:
+                apply_script_rules_to_paragraph(p, active_script_rules)
 
     convert_uni = bool(style_cfg.get("convert_unicode_scripts", True))
     for tc in doc.element.body.iter(qn("w:tc")):
@@ -1618,6 +2122,8 @@ def process_and_export_docx(file_bytes: bytes, blocks: list[dict], style_cfg: di
             if convert_uni:
                 convert_unicode_scripts_in_paragraph(cp)
             rewrite_paragraph_crossrefs_and_citations(cp, entity_data, cit_plan, style_cfg)
+            if active_script_rules:
+                apply_script_rules_to_paragraph(cp, active_script_rules)
 
     # 6. Пересборка References (Crossref)
     ref_blocks = [b for b in blocks if b["role"] == "References"]
@@ -1850,7 +2356,10 @@ def render_tab_style():
     c_up, c_dl = st.columns(2)
     up_json = c_up.file_uploader("Загрузить пресет (.json)", type=["json"], key="style_up")
     if up_json is not None and st.session_state.get("last_style_id") != up_json.file_id:
-        st.session_state.style_cfg.update(json.load(up_json))
+        loaded = json.load(up_json)
+        st.session_state.style_cfg.update(loaded)
+        if "script_rules" not in st.session_state.style_cfg:
+            st.session_state.style_cfg["script_rules"] = copy.deepcopy(DEFAULT_SCRIPT_RULES_CFG)
         st.session_state.last_style_id = up_json.file_id
         st.success("Пресет загружен.")
         st.rerun()
@@ -2105,6 +2614,319 @@ def render_tab_renumber_preview():
         st.info("Цитирования в тексте не обнаружены.")
 
 
+def _render_script_inline_editor(item_key: str, label: str, initial_markup: str, on_save_cb):
+    """Инлайн-редактор с JS-панелью: выделите фрагмент мышкой и нажмите кнопку индекса/курсива/жирного."""
+    safe_id = re.sub(r"[^A-Za-z0-9_]", "_", item_key)
+    inp_key = f"script_inp_{safe_id}"
+    if inp_key not in st.session_state:
+        st.session_state[inp_key] = initial_markup
+
+    aria_id = f"SCRIPT_INP_{safe_id}"
+
+    with st.container(border=True):
+        st.caption(f"Редактирование **{label}** — выделите фрагмент мышкой (например, `−2` или `p`) и нажмите кнопку:")
+        components.html(
+            f"""
+            <style>
+              body {{ margin: 0; padding: 2px 0; font-family: sans-serif; }}
+              .sbar {{ display: flex; flex-wrap: wrap; gap: 6px; }}
+              .sbtn {{
+                padding: 4px 11px; font-size: 13px; border: 1px solid #ccc;
+                border-radius: 5px; background: #fff; cursor: pointer; color: #222;
+              }}
+              .sbtn:hover {{ background: #eef3ff; border-color: #3b6fd8; }}
+            </style>
+            <div class="sbar">
+              <button class="sbtn" onmousedown="event.preventDefault(); wrapSel('^{{', '}}', '2')">X<sup>2</sup> Верхн.</button>
+              <button class="sbtn" onmousedown="event.preventDefault(); wrapSel('_{{', '}}', '2')">X<sub>2</sub> Нижн.</button>
+              <button class="sbtn" onmousedown="event.preventDefault(); wrapSel('*', '*', 'x')"><i>I</i> Курсив</button>
+              <button class="sbtn" onmousedown="event.preventDefault(); wrapSel('**', '**', 'x')"><b>B</b> Жирный</button>
+              <button class="sbtn" onmousedown="event.preventDefault(); insertChar('−')">− Минус</button>
+              <button class="sbtn" onmousedown="event.preventDefault(); insertChar('·')">· Точка</button>
+            </div>
+            <script>
+              function _applyVal(el, newVal, newPos) {{
+                const nativeSetter = Object.getOwnPropertyDescriptor(
+                  window.parent.HTMLInputElement.prototype, 'value'
+                ).set;
+                nativeSetter.call(el, newVal);
+                el.dispatchEvent(new window.parent.Event('input', {{ bubbles: true }}));
+                el.focus();
+                el.setSelectionRange(newPos, newPos);
+              }}
+              function wrapSel(prefix, suffix, placeholder) {{
+                const el = window.parent.document.querySelector('input[aria-label="{aria_id}"]');
+                if (!el) return;
+                const start = el.selectionStart;
+                const end = el.selectionEnd;
+                const val = el.value;
+                const selected = val.substring(start, end) || placeholder;
+                const newVal = val.substring(0, start) + prefix + selected + suffix + val.substring(end);
+                const newPos = start + prefix.length + selected.length + suffix.length;
+                _applyVal(el, newVal, newPos);
+              }}
+              function insertChar(ch) {{
+                const el = window.parent.document.querySelector('input[aria-label="{aria_id}"]');
+                if (!el) return;
+                const start = el.selectionStart;
+                const end = el.selectionEnd;
+                const val = el.value;
+                const newVal = val.substring(0, start) + ch + val.substring(end);
+                _applyVal(el, newVal, start + ch.length);
+              }}
+            </script>
+            """,
+            height=42,
+        )
+
+        curr_val = st.text_input(aria_id, key=inp_key, label_visibility="collapsed")
+        st.markdown(
+            f"<div style='padding:6px 10px;border:1px solid #e2e2e2;border-radius:5px;background:#fafafa;margin-bottom:6px;'>"
+            f"<span style='color:#666;font-size:0.85em;'>Предпросмотр в Word:</span> &nbsp;"
+            f"<span style='font-size:1.05em;'>{script_markup_to_html(curr_val)}</span></div>",
+            unsafe_allow_html=True,
+        )
+
+        c_ok, c_canc, _ = st.columns([1.2, 1, 3])
+        if c_ok.button("💾 Применить и принять", key=f"sc_save_{safe_id}", type="primary", use_container_width=True):
+            on_save_cb(curr_val)
+            st.session_state.script_editing_key = None
+            st.session_state.pop(inp_key, None)
+            st.rerun()
+        if c_canc.button("Отмена", key=f"sc_canc_{safe_id}", use_container_width=True):
+            st.session_state.script_editing_key = None
+            st.session_state.pop(inp_key, None)
+            st.rerun()
+
+
+def render_tab_scripts_and_units():
+    script_cfg = st.session_state.style_cfg.setdefault("script_rules", copy.deepcopy(DEFAULT_SCRIPT_RULES_CFG))
+    decisions = script_cfg.setdefault("decisions", {})
+    custom_rules = script_cfg.setdefault("custom_rules", [])
+
+    st.subheader("Надстрочные и подстрочные индексы, единицы измерения и формулы")
+    st.caption(
+        "Все принятые правки записываются в .docx нативным форматированием Word (w:vertAlign, курсив, жирный) "
+        "с сохранением исходного шрифта и сохраняются в JSON-профиль."
+    )
+
+    # 1. Глобальные настройки стиля единиц
+    s1, s2, s3 = st.columns([1.5, 1.2, 1.5])
+    fmt_opts = ["power", "slash"]
+    fmt_labels = {"power": "Степенной (W·cm⁻²)", "slash": "Через слэш (W/cm²)"}
+    script_cfg["unit_format"] = s1.selectbox(
+        "Стандарт записи единиц",
+        fmt_opts,
+        index=fmt_opts.index(script_cfg.get("unit_format", "power")),
+        format_func=lambda x: fmt_labels[x],
+    )
+    sep_opts = ["·", " "]
+    sep_labels = {"·": "Средняя точка (Ω·cm²)", " ": "Пробел (Ω cm²)"}
+    script_cfg["unit_sep"] = s2.selectbox(
+        "Разделитель единиц",
+        sep_opts,
+        index=sep_opts.index(script_cfg.get("unit_sep", "·")),
+        format_func=lambda x: sep_labels[x],
+    )
+    script_cfg["use_typographic_minus"] = s3.checkbox(
+        "Типографический минус (−) в степенях",
+        value=bool(script_cfg.get("use_typographic_minus", True)),
+    )
+
+    # 2. Добавление пользовательского элемента (Rp, Ea, pO2 и др.)
+    with st.expander("➕ Добавить свой элемент (например, Rp, Ea, pO2, W·cm–2)", expanded=False):
+        ca1, ca2, ca3 = st.columns([1.5, 1.8, 1])
+        new_pat = ca1.text_input("Исходный текст в статье", placeholder="Например: Rp", key="custom_pat_in")
+        auto_sug = suggest_custom_markup(new_pat, script_cfg) if new_pat.strip() else ""
+        new_mk = ca2.text_input(
+            "Разметка (^{верх}, _{низ}, *курсив*)",
+            value=auto_sug,
+            placeholder="Например: *R*_{p}",
+            key="custom_mk_in",
+        )
+        new_ww = ca3.checkbox("Только целое слово", value=True, key="custom_ww_in")
+        if new_mk.strip():
+            st.markdown(
+                f"Предпросмотр: **{new_pat}** → <span style='font-size:1.05em;'>{script_markup_to_html(new_mk)}</span>",
+                unsafe_allow_html=True,
+            )
+        if st.button("Добавить правило", type="primary", disabled=not (new_pat.strip() and new_mk.strip())):
+            cid = f"c_{len(custom_rules) + 1}_{re.sub(r'[^A-Za-z0-9]', '', new_pat)[:10]}"
+            custom_rules.append({
+                "id": cid,
+                "pattern": new_pat.strip(),
+                "markup": new_mk.strip(),
+                "whole_word": bool(new_ww),
+                "enabled": True,
+            })
+            st.success(f"Правило для «{new_pat.strip()}» добавлено.")
+            st.rerun()
+
+    blocks = st.session_state.blocks
+    if not blocks:
+        st.info("Загрузите документ на вкладке 2, чтобы просканировать единицы измерения и формулы. Пользовательские правила уже можно добавлять выше.")
+        return
+
+    scanned = scan_document_scripts_and_units(blocks, script_cfg)
+
+    # 3. Фильтры и массовые действия
+    st.divider()
+    f1, f2, b1, b2, b3 = st.columns([1.5, 1.5, 1, 1, 1])
+    cat_opts = ["Все", "Единицы измерения", "Химические формулы", "Степени десятки", "Пользовательские"]
+    sel_cat = f1.selectbox("Категория", cat_opts, key="script_cat_flt")
+    q_txt = f2.text_input("Поиск", "", key="script_q_flt").strip().lower()
+
+    if b1.button("✅ Принять все", use_container_width=True):
+        for it in scanned:
+            if it["category"] == "Пользовательские":
+                for cr in custom_rules:
+                    if cr["id"] == it.get("custom_id"):
+                        cr["enabled"] = True
+            else:
+                k = it["key"]
+                curr_mk = decisions.get(k, {}).get("markup") or it["suggested_markup"]
+                decisions[k] = {
+                    "status": "accepted",
+                    "markup": curr_mk,
+                    "variants": list(it["variants"].keys()),
+                    "whole_word": it["whole_word"],
+                    "category": it["category"],
+                }
+        st.rerun()
+
+    if b2.button("❌ Отклонить все", use_container_width=True):
+        for it in scanned:
+            if it["category"] == "Пользовательские":
+                for cr in custom_rules:
+                    if cr["id"] == it.get("custom_id"):
+                        cr["enabled"] = False
+            else:
+                k = it["key"]
+                curr_mk = decisions.get(k, {}).get("markup") or it["suggested_markup"]
+                decisions[k] = {
+                    "status": "rejected",
+                    "markup": curr_mk,
+                    "variants": list(it["variants"].keys()),
+                    "whole_word": it["whole_word"],
+                    "category": it["category"],
+                }
+        st.rerun()
+
+    if b3.button("🔄 Сбросить", use_container_width=True):
+        script_cfg["decisions"] = {}
+        st.session_state.script_editing_key = None
+        st.rerun()
+
+    visible = [
+        it for it in scanned
+        if (sel_cat == "Все" or it["category"] == sel_cat)
+        and (not q_txt or q_txt in " ".join(it["variants"].keys()).lower() or q_txt in it["suggested_markup"].lower())
+    ]
+
+    acc_cnt = sum(1 for v in decisions.values() if v.get("status") == "accepted") + sum(1 for cr in custom_rules if cr.get("enabled", True))
+    st.caption(f"Показано элементов: **{len(visible)}** из {len(scanned)} | Принято к замене при экспорте: **{acc_cnt}**")
+
+    if not visible:
+        st.info("По выбранному фильтру элементов не найдено.")
+        return
+
+    for it in visible:
+        item_key = it["key"]
+        is_custom = it["category"] == "Пользовательские"
+        safe_id = re.sub(r"[^A-Za-z0-9_]", "_", item_key)
+
+        if is_custom:
+            crule = next((c for c in custom_rules if c["id"] == it.get("custom_id")), None)
+            if crule is None:
+                continue
+            status = "accepted" if crule.get("enabled", True) else "rejected"
+            eff_markup = crule.get("markup", it["suggested_markup"])
+        else:
+            dec = decisions.get(item_key, {})
+            status = dec.get("status", "pending")
+            eff_markup = dec.get("markup") or it["suggested_markup"]
+
+        variants_str = ", ".join(f"`{v}` ({c})" for v, c in sorted(it["variants"].items(), key=lambda x: -x[1]))
+        badge = "✅ Принято" if status == "accepted" else ("❌ Отклонено" if status == "rejected" else "⏳ Ожидает")
+
+        with st.container(border=True):
+            c_info, c_prev, c_act = st.columns([2.4, 1.8, 1.8])
+            with c_info:
+                st.markdown(f"**{it['category']}** · встречено **{it['count']}** раз · {badge}")
+                st.markdown(f"Найдено: {variants_str}")
+                if it["snippets"]:
+                    with st.expander("Контекст в статье", expanded=False):
+                        for sn in it["snippets"]:
+                            st.caption(sn)
+
+            with c_prev:
+                st.markdown(
+                    f"<div style='padding:8px 10px;border:1px solid #e5e5e5;border-radius:6px;background:#fcfcfc;'>"
+                    f"<span style='font-size:0.8em;color:#777;'>В Word будет:</span><br>"
+                    f"<span style='font-size:1.1em;'>{script_markup_to_html(eff_markup)}</span></div>",
+                    unsafe_allow_html=True,
+                )
+
+            with c_act:
+                ac1, ac2, ac3 = st.columns(3)
+                if ac1.button("✅", key=f"acc_{safe_id}", help="Принять предложение", use_container_width=True):
+                    if is_custom:
+                        crule["enabled"] = True
+                    else:
+                        decisions[item_key] = {
+                            "status": "accepted",
+                            "markup": eff_markup,
+                            "variants": list(it["variants"].keys()),
+                            "whole_word": it["whole_word"],
+                            "category": it["category"],
+                        }
+                    st.rerun()
+
+                if ac2.button("❌", key=f"rej_{safe_id}", help="Отклонить", use_container_width=True):
+                    if is_custom:
+                        crule["enabled"] = False
+                    else:
+                        decisions[item_key] = {
+                            "status": "rejected",
+                            "markup": eff_markup,
+                            "variants": list(it["variants"].keys()),
+                            "whole_word": it["whole_word"],
+                            "category": it["category"],
+                        }
+                    st.rerun()
+
+                if ac3.button("✏️", key=f"edt_{safe_id}", help="Редактировать вручную", use_container_width=True):
+                    st.session_state.script_editing_key = item_key
+                    st.session_state.pop(f"script_inp_{safe_id}", None)
+                    st.rerun()
+
+                if is_custom:
+                    if st.button("🗑️ Удалить правило", key=f"del_{safe_id}", use_container_width=True):
+                        script_cfg["custom_rules"] = [c for c in custom_rules if c["id"] != crule["id"]]
+                        st.rerun()
+
+            if st.session_state.script_editing_key == item_key:
+                def _save_edited(new_mk, _is_custom=is_custom, _key=item_key, _it=it, _crule=crule if is_custom else None):
+                    if _is_custom and _crule is not None:
+                        _crule["markup"] = new_mk
+                        _crule["enabled"] = True
+                    else:
+                        decisions[_key] = {
+                            "status": "accepted",
+                            "markup": new_mk,
+                            "variants": list(_it["variants"].keys()),
+                            "whole_word": _it["whole_word"],
+                            "category": _it["category"],
+                        }
+
+                _render_script_inline_editor(
+                    item_key=item_key,
+                    label=", ".join(it["variants"].keys()),
+                    initial_markup=eff_markup,
+                    on_save_cb=_save_edited,
+                )
+
+
 def render_tab_export():
     if not st.session_state.docx_bytes or not st.session_state.blocks:
         st.info("Сначала загрузите и разметьте документ на вкладке 2.")
@@ -2155,7 +2977,8 @@ def main():
         "1. Стиль журнала (JSON)",
         "2. Загрузка и разметка (.doc/.docx)",
         "3. Перенумерация и References",
-        "4. Диагностика и экспорт .docx",
+        "4. Индексы и единицы",
+        "5. Диагностика и экспорт .docx",
     ])
     with tabs[0]:
         render_tab_style()
@@ -2164,6 +2987,8 @@ def main():
     with tabs[2]:
         render_tab_renumber_preview()
     with tabs[3]:
+        render_tab_scripts_and_units()
+    with tabs[4]:
         render_tab_export()
 
 
