@@ -1140,18 +1140,37 @@ def apply_script_rules_to_paragraph(paragraph, active_rules: list[dict]):
     p_el = paragraph._p
     orig_children = list(p_el)
 
+    # Разворачиваем w:sdt, но не трогаем гиперссылки
+    flat_children = []
+    for ch in orig_children:
+        if ch.tag == qn("w:sdt"):
+            sdt_c = ch.find(qn("w:sdtContent"))
+            if sdt_c is not None:
+                flat_children.extend(list(sdt_c))
+                continue
+        flat_children.append(ch)
+
     segments = []
     curr_runs = []
-    for ch in orig_children:
-        if _is_plain_text_run(ch):
+    pending_bms = []
+    for ch in flat_children:
+        # Теги проверки орфографии Word (красное подчёркивание) часто рвут слово пополам — пропускаем их
+        if ch.tag == qn("w:proofErr"):
+            continue
+        if ch.tag in (qn("w:bookmarkStart"), qn("w:bookmarkEnd")):
+            if curr_runs:
+                pending_bms.append(ch)
+            else:
+                segments.append(("opaque", ch))
+        elif _is_plain_text_run(ch):
             curr_runs.append(ch)
         else:
             if curr_runs:
-                segments.append(("runs", curr_runs))
-                curr_runs = []
+                segments.append(("runs", (curr_runs, pending_bms)))
+                curr_runs, pending_bms = [], []
             segments.append(("opaque", ch))
     if curr_runs:
-        segments.append(("runs", curr_runs))
+        segments.append(("runs", (curr_runs, pending_bms)))
 
     compiled = []
     for r in active_rules:
@@ -1167,7 +1186,7 @@ def apply_script_rules_to_paragraph(paragraph, active_rules: list[dict]):
             new_children.append(payload)
             continue
 
-        runs = payload
+        runs, bms = payload
         chars, char_rPr = [], []
         for r in runs:
             rPr = r.find(qn("w:rPr"))
@@ -1184,6 +1203,7 @@ def apply_script_rules_to_paragraph(paragraph, active_rules: list[dict]):
         full_text = "".join(chars)
         if not full_text.strip():
             new_children.extend(runs)
+            new_children.extend(bms)
             continue
 
         # Маскируем DOI/URL, чтобы не повредить ссылки
@@ -1201,6 +1221,7 @@ def apply_script_rules_to_paragraph(paragraph, active_rules: list[dict]):
 
         if not replacements:
             new_children.extend(runs)
+            new_children.extend(bms)
             continue
 
         any_changed = True
@@ -1232,6 +1253,7 @@ def apply_script_rules_to_paragraph(paragraph, active_rules: list[dict]):
                 )
             cursor = e_i
         emit_slice(cursor, len(full_text))
+        new_children.extend(bms)
 
     if not any_changed:
         return
