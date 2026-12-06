@@ -2728,8 +2728,8 @@ def render_tab_scripts_and_units():
 
     st.subheader("Надстрочные и подстрочные индексы, единицы измерения и формулы")
     st.caption(
-        "Все принятые правки записываются в .docx нативным форматированием Word (w:vertAlign, курсив, жирный) "
-        "с сохранением исходного шрифта и сохраняются в JSON-профиль."
+        "По умолчанию все найденные элементы отклонены — при экспорте заменяются только те, которые вы явно приняли (✅). "
+        "Правки записываются нативным форматированием Word (w:vertAlign, курсив, жирный) и сохраняются в JSON-профиль."
     )
 
     # 1. Глобальные настройки стиля единиц
@@ -2791,6 +2791,15 @@ def render_tab_scripts_and_units():
 
     scanned = scan_document_scripts_and_units(blocks, script_cfg)
 
+    # Синхронизируем не редактировавшиеся вручную записи с актуальным глобальным стилем единиц
+    for it in scanned:
+        if it["category"] == "Пользовательские":
+            continue
+        k = it["key"]
+        if k in decisions and not decisions[k].get("is_manual", False):
+            decisions[k]["markup"] = it["suggested_markup"]
+            decisions[k]["variants"] = list(it["variants"].keys())
+
     # 3. Фильтры и массовые действия
     st.divider()
     f1, f2, b1, b2, b3 = st.columns([1.5, 1.5, 1, 1, 1])
@@ -2806,10 +2815,12 @@ def render_tab_scripts_and_units():
                         cr["enabled"] = True
             else:
                 k = it["key"]
-                curr_mk = decisions.get(k, {}).get("markup") or it["suggested_markup"]
+                prev = decisions.get(k, {})
+                is_man = bool(prev.get("is_manual", False))
                 decisions[k] = {
                     "status": "accepted",
-                    "markup": curr_mk,
+                    "markup": prev.get("markup") if is_man else it["suggested_markup"],
+                    "is_manual": is_man,
                     "variants": list(it["variants"].keys()),
                     "whole_word": it["whole_word"],
                     "category": it["category"],
@@ -2824,10 +2835,12 @@ def render_tab_scripts_and_units():
                         cr["enabled"] = False
             else:
                 k = it["key"]
-                curr_mk = decisions.get(k, {}).get("markup") or it["suggested_markup"]
+                prev = decisions.get(k, {})
+                is_man = bool(prev.get("is_manual", False))
                 decisions[k] = {
                     "status": "rejected",
-                    "markup": curr_mk,
+                    "markup": prev.get("markup") if is_man else it["suggested_markup"],
+                    "is_manual": is_man,
                     "variants": list(it["variants"].keys()),
                     "whole_word": it["whole_word"],
                     "category": it["category"],
@@ -2863,13 +2876,16 @@ def render_tab_scripts_and_units():
                 continue
             status = "accepted" if crule.get("enabled", True) else "rejected"
             eff_markup = crule.get("markup", it["suggested_markup"])
+            is_manual = True
         else:
             dec = decisions.get(item_key, {})
-            status = dec.get("status", "pending")
-            eff_markup = dec.get("markup") or it["suggested_markup"]
+            # По умолчанию всё отклонено, пока пользователь явно не примет
+            status = dec.get("status", "rejected")
+            is_manual = bool(dec.get("is_manual", False))
+            eff_markup = dec.get("markup") if (is_manual and dec.get("markup")) else it["suggested_markup"]
 
         variants_str = ", ".join(f"`{v}` ({c})" for v, c in sorted(it["variants"].items(), key=lambda x: -x[1]))
-        badge = "✅ Принято" if status == "accepted" else ("❌ Отклонено" if status == "rejected" else "⏳ Ожидает")
+        badge = "✅ Принято" if status == "accepted" else "❌ Отклонено"
 
         with st.container(border=True):
             c_info, c_prev, c_act = st.columns([2.4, 1.8, 1.8])
@@ -2898,6 +2914,7 @@ def render_tab_scripts_and_units():
                         decisions[item_key] = {
                             "status": "accepted",
                             "markup": eff_markup,
+                            "is_manual": is_manual,
                             "variants": list(it["variants"].keys()),
                             "whole_word": it["whole_word"],
                             "category": it["category"],
@@ -2911,6 +2928,7 @@ def render_tab_scripts_and_units():
                         decisions[item_key] = {
                             "status": "rejected",
                             "markup": eff_markup,
+                            "is_manual": is_manual,
                             "variants": list(it["variants"].keys()),
                             "whole_word": it["whole_word"],
                             "category": it["category"],
@@ -2936,6 +2954,7 @@ def render_tab_scripts_and_units():
                         decisions[_key] = {
                             "status": "accepted",
                             "markup": new_mk,
+                            "is_manual": True,
                             "variants": list(_it["variants"].keys()),
                             "whole_word": _it["whole_word"],
                             "category": _it["category"],
