@@ -597,6 +597,8 @@ def compute_citation_plan(
                     ordered_keys.append(key)
                     new_dois.append(it["orig"])
         else:
+            if not existing_refs:
+                return
             old_n = it["value"]
             key = ("old", old_n)
             if key not in key_to_new:
