@@ -114,6 +114,7 @@ UNICODE_SCRIPT_SPLIT_RE = re.compile(rf"([{_SUB_CHARS}]+|[{_SUP_CHARS}]+)")
 
 MATH_NS = "{http://schemas.openxmlformats.org/officeDocument/2006/math}"
 CAPTION_TOKEN_RE = r"(?:S?\d+[a-z]?|[A-Z]\d*)"
+REF_NUM_TOKEN_RE = r"(?:S?\d+|[A-Z]\d*)"
 
 DOI_IN_PAYLOAD_RE = re.compile(r"(?:https?://(?:dx\.)?doi\.org/|doi:\s*)?(10\.\d{4,9}/[^\s,;\]\)]+)", re.IGNORECASE)
 _ONE_CIT_ATOM = r"(?:(?:https?://(?:dx\.)?doi\.org/|doi:\s*)?10\.\d{4,9}/[^\s,;\]\)]+|\d+(?:\s*[-–—]\s*\d+)?)"
@@ -639,8 +640,8 @@ def compute_citation_plan(
     sch_map = entity_data["maps"]["sch"]
     tbl_map = entity_data["maps"]["tbl"]
 
-    fig_pat = rf"\b(?:Figures?|Figs?\.?)\s+({CAPTION_TOKEN_RE})(?:\s*\(([a-z](?:\s*[-–,]\s*[a-z])*)\)|([a-z](?:[-–,][a-z])*))?\b"
-    sch_pat = rf"\b(?:Schemes?|Схем[аы]?)\s+({CAPTION_TOKEN_RE})(?:\s*\(([a-z](?:\s*[-–,]\s*[a-z])*)\)|([a-z](?:[-–,][a-z])*))?\b"
+    fig_pat = rf"\b(?:Figures?|Figs?\.?)\s+({REF_NUM_TOKEN_RE})(?:\s*\(([a-z](?:\s*[-–,]\s*[a-z])*)\)|([a-z](?:[-–,][a-z])*))?\b"
+    sch_pat = rf"\b(?:Schemes?|Схем[аы]?)\s+({REF_NUM_TOKEN_RE})(?:\s*\(([a-z](?:\s*[-–,]\s*[a-z])*)\)|([a-z](?:[-–,][a-z])*))?\b"
 
     for b in blocks:
         if b["role"] not in ("Body text", "H1 (Section)", "H2 (Subsection)", "H3 (Sub-subsection)"):
@@ -1565,6 +1566,8 @@ def rewrite_paragraph_crossrefs_and_citations(paragraph, entity_data: dict, cit_
     curr_runs = []
 
     for ch in children:
+        if ch.tag == qn("w:proofErr"):
+            continue
         if ch.tag == qn("w:pPr") or ch.tag in (qn("w:bookmarkStart"), qn("w:bookmarkEnd")):
             if curr_runs:
                 segments.append(("runs", curr_runs))
@@ -1649,7 +1652,7 @@ def _process_run_segment(runs: list, entity_data: dict, cit_plan: dict, style_cf
             mark_if_free(m.start(), m.end(), [_make_hyperlink_el(f"eq_{new_n}", f"{eq_pref} {eq_fmt.format(n=new_n)}", style_cfg, base_rPr=char_rPr[m.start()])])
 
     fig_pref = style_cfg.get("fig_ref_prefix", "Fig.")
-    fig_pat = rf"\b(?:Figures?|Figs?\.?)\s+({CAPTION_TOKEN_RE})(?:\s*\(([a-z](?:\s*[-–,]\s*[a-z])*)\)|([a-z](?:[-–,][a-z])*))?\b"
+    fig_pat = rf"\b(?:Figures?|Figs?\.?)\s+({REF_NUM_TOKEN_RE})(?:\s*\(([a-z](?:\s*[-–,]\s*[a-z])*)\)|([a-z](?:[-–,][a-z])*))?\b"
     for m in re.finditer(fig_pat, full_text, re.IGNORECASE):
         new_n = fig_map.get(m.group(1))
         if new_n:
@@ -1657,7 +1660,7 @@ def _process_run_segment(runs: list, entity_data: dict, cit_plan: dict, style_cf
             mark_if_free(m.start(), m.end(), [_make_hyperlink_el(f"fig_{new_n}", f"{fig_pref} {new_n}{panel}", style_cfg, base_rPr=char_rPr[m.start()])])
 
     sch_pref = style_cfg.get("sch_ref_prefix", "Scheme")
-    sch_pat = rf"\b(?:Schemes?|Схем[аы]?)\s+({CAPTION_TOKEN_RE})(?:\s*\(([a-z](?:\s*[-–,]\s*[a-z])*)\)|([a-z](?:[-–,][a-z])*))?\b"
+    sch_pat = rf"\b(?:Schemes?|Схем[аы]?)\s+({REF_NUM_TOKEN_RE})(?:\s*\(([a-z](?:\s*[-–,]\s*[a-z])*)\)|([a-z](?:[-–,][a-z])*))?\b"
     for m in re.finditer(sch_pat, full_text, re.IGNORECASE):
         new_n = sch_map.get(m.group(1))
         if new_n:
