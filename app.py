@@ -241,11 +241,11 @@ def _auto_detect_role(text: str, style_name: str, has_eq: bool, in_refs: bool) -
     if has_eq and (not s or re.fullmatch(r"[\(\[]\s*[A-Za-z0-9]+\s*[\)\]]\.?", s)):
         return "Equation"
 
-    if re.match(rf"^(?:Figure|Fig\.?)\s+{CAPTION_TOKEN_RE}(?:\s*[\.\:\-–—•]\s*|\s+)", s, re.IGNORECASE):
+    if re.match(rf"^(?:Figure|Fig\.?)\s+{CAPTION_TOKEN_RE}\s*[\.\:\-–—•]\s*", s, re.IGNORECASE):
         return "Figure caption"
-    if re.match(rf"^(?:Scheme|Схема)\s+{CAPTION_TOKEN_RE}(?:\s*[\.\:\-–—•]\s*|\s+)", s, re.IGNORECASE):
+    if re.match(rf"^(?:Scheme|Схема)\s+{CAPTION_TOKEN_RE}\s*[\.\:\-–—•]\s*", s, re.IGNORECASE):
         return "Scheme caption"
-    if re.match(rf"^(?:Table|Таблица)\s+{CAPTION_TOKEN_RE}(?:\s*[\.\:\-–—•]\s*|\s+)", s, re.IGNORECASE):
+    if re.match(rf"^(?:Table|Таблица)\s+{CAPTION_TOKEN_RE}\s*[\.\:\-–—•]\s*", s, re.IGNORECASE):
         return "Table caption"
 
     if "heading 1" in st_low or re.match(r"^\d+\.\s+[A-ZА-ЯЁ]", s):
