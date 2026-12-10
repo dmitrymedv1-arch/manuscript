@@ -1670,10 +1670,28 @@ def _process_run_segment(runs: list, entity_data: dict, cit_plan: dict, style_cf
             mark_if_free(m.start(), m.end(), [_make_hyperlink_el(f"sch_{new_n}", f"{sch_pref} {new_n}{panel}", style_cfg, base_rPr=char_rPr[m.start()])])
 
     tbl_pref = style_cfg.get("tbl_ref_prefix", "Table")
-    for m in re.finditer(rf"\b(?:Tables?|Таблиц[аы]?)\s+({CAPTION_TOKEN_RE})\b", full_text, re.IGNORECASE):
-        new_n = tbl_map.get(m.group(1))
-        if new_n:
-            mark_if_free(m.start(), m.end(), [_make_hyperlink_el(f"tbl_{new_n}", f"{tbl_pref} {new_n}", style_cfg, base_rPr=char_rPr[m.start()])])
+    tbl_pref_pl = style_cfg.get("tbl_ref_plural", "Tables")
+    _tbl_sep = r"(?:,\s*\b(?:and|и)\b|[-–—,]|\b(?:and|и)\b)"
+    tbl_pat = rf"\b(?:Tables?|Таблиц[аы]?)\s+({REF_NUM_TOKEN_RE})((?:\s*{_tbl_sep}\s*{REF_NUM_TOKEN_RE})*)\b"
+    for m in re.finditer(tbl_pat, full_text, re.IGNORECASE):
+        new_n1 = tbl_map.get(m.group(1))
+        if not new_n1:
+            continue
+        base_rPr = char_rPr[m.start()]
+        tail = m.group(2) or ""
+        if tail:
+            els = [_make_hyperlink_el(f"tbl_{new_n1}", f"{tbl_pref_pl} {new_n1}", style_cfg, base_rPr=base_rPr)]
+            for sm in re.finditer(rf"(\s*{_tbl_sep}\s*)({REF_NUM_TOKEN_RE})", tail, re.IGNORECASE):
+                sep_txt, tok_i = sm.group(1), sm.group(2)
+                els.append(_make_run_el(sep_txt, base_rPr=base_rPr))
+                new_ni = tbl_map.get(tok_i)
+                if new_ni:
+                    els.append(_make_hyperlink_el(f"tbl_{new_ni}", str(new_ni), style_cfg, base_rPr=base_rPr))
+                else:
+                    els.append(_make_run_el(tok_i, base_rPr=base_rPr))
+            mark_if_free(m.start(), m.end(), els)
+        else:
+            mark_if_free(m.start(), m.end(), [_make_hyperlink_el(f"tbl_{new_n1}", f"{tbl_pref} {new_n1}", style_cfg, base_rPr=base_rPr)])
 
     sec_pref = style_cfg.get("sec_ref_prefix", "Section")
     for m in re.finditer(r"\b(?:Sections?|Sec\.?)\s+(\d+(?:\.\d+)*)\b", full_text, re.IGNORECASE):
