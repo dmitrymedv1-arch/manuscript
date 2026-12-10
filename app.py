@@ -2436,7 +2436,7 @@ def render_tab_style():
         r1, r2, r3, r4 = st.columns(4)
         cfg["fig_cap_prefix"] = r1.text_input("Подпись рис. (префикс)", value=cfg["fig_cap_prefix"])
         cfg["fig_cap_sep"] = r2.text_input("Разделитель рис.", value=cfg["fig_cap_sep"])
-        cfg["fig_ref_prefix"] = r3.text_input("Ссылка в тексте (рис.)", value=cfg["fig_ref_prefix"])
+        cfg["fig_ref_prefix"] = r3.text_input("Ссылка в тексте (рис.)", value=cfg["fig_cap_prefix"])
         cfg["fig_cap_bold_prefix"] = r4.checkbox("Жирный префикс рис.", value=cfg["fig_cap_bold_prefix"])
 
         s1, s2, s3, s4 = st.columns(4)
